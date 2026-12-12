@@ -96,9 +96,11 @@ class ResponseSizeTest {
         assertTrue(expected.getBytes(StandardCharsets.UTF_8).length > CHUNK * 4,
                 "the payload must genuinely span several blocks, or this test verifies nothing");
 
-        try (StubServer server = new StubServer().onData("/api/v1/jobs/recordInfo", """
+        String taskJson = """
                 {"taskId":"task_123","model":"m","state":"failed","cost":"0","settled":true,
-                 "createdAt":"2026-09-20T08:30:00Z","errorMessage":"%s"}""".formatted(expected))) {
+                 "createdAt":"2026-09-20T08:30:00Z","errorMessage":"%s"}""".formatted(expected);
+        try (StubServer server = new StubServer().on("/v1/tasks/", (request, exchange) ->
+                StubServer.respond(exchange, 200, taskJson))) {
             TaskRecord task = server.client().getTask("task_123");
 
             assertEquals(TaskState.FAILED, task.state());

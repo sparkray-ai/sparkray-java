@@ -50,4 +50,14 @@ public final class SparkRayWebhookException extends SparkRayException {
     public Reason reason() {
         return reason;
     }
+
+    /**
+     * Always {@link SparkRayErrorKind#WEBHOOK_VERIFICATION}.
+     *
+     * @return Always {@link SparkRayErrorKind#WEBHOOK_VERIFICATION}
+     */
+    @Override
+    public SparkRayErrorKind kind() {
+        return SparkRayErrorKind.WEBHOOK_VERIFICATION;
+    }
 }

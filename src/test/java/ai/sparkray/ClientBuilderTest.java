@@ -75,7 +75,7 @@ class ClientBuilderTest {
         assertEquals("https://api.sparkray.ai/api/v1", client.baseUrl());
         assertEquals(Duration.ofSeconds(30), client.requestTimeout());
         assertEquals(Duration.ofMinutes(10), client.uploadTimeout());
-        assertEquals(Duration.ofMinutes(10), client.waitTimeout());
-        assertEquals(3, client.maxRetries());
+        assertEquals(Duration.ofMinutes(21), client.waitTimeout());
+        assertEquals(2, client.maxRetries());
     }
 }

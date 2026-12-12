@@ -128,10 +128,24 @@ public record TaskRecord(String taskId, String sourceTaskId, String model, TaskS
     /**
      * The failure identifier, present only on a failed task.
      *
+     * <p>Empty while the task is {@link #reviewPending() being verified}: that is not a failure.
+     *
      * @return the error code, or empty when the task did not fail
      */
     public Optional<TaskErrorCode> failure() {
-        return Optional.ofNullable(errorCode);
+        return reviewPending() ? Optional.empty() : Optional.ofNullable(errorCode);
+    }
+
+    /**
+     * Whether the submission is being verified ({@code errorCode} {@code review_pending} on a task
+     * that is not terminal).
+     *
+     * <p>The task exists and is not a failure: keep the ID, keep polling, and never resubmit.
+     *
+     * @return true while the submission is being verified
+     */
+    public boolean reviewPending() {
+        return errorCode == TaskErrorCode.REVIEW_PENDING && !terminal();
     }
 
     /**

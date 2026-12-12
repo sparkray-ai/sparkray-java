@@ -32,4 +32,14 @@ public final class SparkRayUploadException extends SparkRayException {
     public int httpStatus() {
         return httpStatus;
     }
+
+    /**
+     * Always {@link SparkRayErrorKind#UPLOAD}.
+     *
+     * @return Always {@link SparkRayErrorKind#UPLOAD}
+     */
+    @Override
+    public SparkRayErrorKind kind() {
+        return SparkRayErrorKind.UPLOAD;
+    }
 }

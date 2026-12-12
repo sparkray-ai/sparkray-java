@@ -6,9 +6,12 @@ import com.fasterxml.jackson.annotation.JsonValue;
 /**
  * Stable failure identifier on a failed task.
  *
- * <p>The nine values are the entire public vocabulary. Per the contract an unrecognised value
- * is to be handled as {@link #UPSTREAM_FAILED}, and that is exactly what deserialization does,
- * so client code can switch on this enum without a defensive default that never fires.
+ * <p>An unrecognised value is handled as {@link #UPSTREAM_FAILED}, and that is exactly what
+ * deserialization does, so client code can switch on this enum without a defensive default that
+ * never fires.
+ *
+ * <p>{@link #REVIEW_PENDING} on a task that is not terminal is <b>not a failure</b>: the submission
+ * is being verified. Keep the ID, keep polling, never resubmit; see {@link TaskRecord#reviewPending()}.
  */
 public enum TaskErrorCode {
 
@@ -29,7 +32,11 @@ public enum TaskErrorCode {
     /** A referenced image, video or audio input could not be used. */
     INVALID_ASSET("invalid_asset"),
     /** The model service failed for a reason with no more specific identifier. */
-    UPSTREAM_FAILED("upstream_failed");
+    UPSTREAM_FAILED("upstream_failed"),
+    /** The submission is being verified. Not a failure while the task is not terminal: keep polling. */
+    REVIEW_PENDING("review_pending"),
+    /** Rejected before running ({@code failed}, settled); the reservation was released. */
+    SUBMISSION_REJECTED("submission_rejected");
 
     private final String wireValue;
 

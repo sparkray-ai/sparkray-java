@@ -36,4 +36,14 @@ public final class SparkRayProtocolException extends SparkRayException {
     public int httpStatus() {
         return httpStatus;
     }
+
+    /**
+     * Always {@link SparkRayErrorKind#PROTOCOL}.
+     *
+     * @return Always {@link SparkRayErrorKind#PROTOCOL}
+     */
+    @Override
+    public SparkRayErrorKind kind() {
+        return SparkRayErrorKind.PROTOCOL;
+    }
 }

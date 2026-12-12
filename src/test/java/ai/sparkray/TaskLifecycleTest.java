@@ -2,650 +2,582 @@ package ai.sparkray;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sun.net.httpserver.HttpExchange;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.time.Duration;
-import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
-/** Quoting, task creation, polling and refunds - the stretch where money moves. */
+/**
+ * Quoting, task creation on the unified endpoints, polling, listing, purge and retry - the stretch
+ * where money moves. Stub responses follow the contract byte for byte: {@code POST /v1/tasks}
+ * answers 202 with a bare object and a top-level {@code taskId}, {@code /v1/*} failures are
+ * {@code {"error":{...}}}, and {@code /api/v1/*} answers with the envelope.
+ */
 class TaskLifecycleTest {
 
     private static final ObjectMapper MAPPER = SparkRayClient.newObjectMapper();
+    private static final String MODEL = "publisher/model-2.0/text-to-image";
 
     private static final String QUOTE = """
-            {"quoteId":"qt_signed_token","model":"publisher/model-2.0/text-to-image","estimatedCost":"0.000000045",
-             "maxCharge":"0.09","currency":"USD","quantity":"5","unit":"per_second",
-             "expiresAt":"2036-09-20T08:35:00Z"}""";
+            {"serverTime":"2026-12-12T10:00:00Z","model":"publisher/model-2.0/text-to-image",
+             "amountUsd":"0.050000000","amount":"0.050000000","currency":"USD","unit":"image",
+             "quantity":"1","priceType":"estimate"}""";
 
     private static final String ACCEPTED = """
-            {"taskId":"task_123","state":"queued","estimatedCost":"0.09",
-             "deadlineAt":"2026-09-20T09:00:00Z"}""";
+            {"taskId":"sr_1","id":"sr_1","model":"publisher/model-2.0/text-to-image","state":"queued",
+             "estimatedCost":"0.050000000","createdAt":"2026-12-12T10:00:00Z"}""";
 
     private static CreateTaskRequest request() {
-        return CreateTaskRequest.of("publisher/model-2.0/text-to-image", Map.of("prompt", "a paper-cut city"));
+        return CreateTaskRequest.of(MODEL, Map.of("prompt", "a paper-cut city"));
     }
 
-    private static void serveUnavailable(com.sun.net.httpserver.HttpExchange exchange) throws IOException {
-        exchange.getResponseHeaders().add("Retry-After", "0");
-        StubServer.respond(exchange, 503,
-                "{\"code\":50301,\"msg\":\"no usable deployment\",\"request_id\":\"req_503\"}");
+    private static String task(String state, boolean settled, String extra) {
+        return "{\"taskId\":\"sr_1\",\"model\":\"" + MODEL + "\",\"state\":\"" + state + "\",\"cost\":\"0.050000000\","
+                + "\"settled\":" + settled + ",\"createdAt\":\"2026-12-12T10:00:00Z\","
+                + "\"deadlineAt\":\"2026-12-12T10:20:00Z\",\"contentState\":\"present\","
+                + "\"retention\":{\"outputsExpireAt\":\"2027-01-11T10:00:00Z\","
+                + "\"promptsExpireAt\":\"2027-01-11T10:00:00Z\",\"source\":\"platform\"}"
+                + (extra == null ? "" : "," + extra) + "}";
     }
+
+    private static String unifiedError(String type, String code, String message) {
+        return "{\"error\":{\"message\":\"" + message + "\",\"type\":\"" + type + "\",\"code\":\"" + code
+                + "\",\"param\":null}}";
+    }
+
+    private static void respond(HttpExchange exchange, int status, String body, Map<String, String> headers)
+            throws IOException {
+        headers.forEach((name, value) -> exchange.getResponseHeaders().add(name, value));
+        StubServer.respond(exchange, status, body);
+    }
+
+    private static StubServer createAnswering(int status, String body, AtomicInteger attempts) throws IOException {
+        return new StubServer().on("/v1/tasks", (request, exchange) -> {
+            attempts.incrementAndGet();
+            respond(exchange, status, body, Map.of("X-SparkRay-Request-Id", "req_unified", "Retry-After", "0"));
+        });
+    }
+
+    // ── quote ───────────────────────────────────────────────────────────
 
     @Test
-    @DisplayName("the quote's amount survives as an exact decimal, and its expiry is read from the wire")
+    @DisplayName("the quote reads the contract's fields and sends only model and input")
     void quote() throws Exception {
         try (StubServer server = new StubServer().onData("/api/v1/jobs/quote", QUOTE)) {
-            TaskQuote quote = server.client().quote(request());
+            TaskQuote quote = server.client().quote(request()
+                    .withCallBackUrl("https://hooks.example.test/sparkray")
+                    .withExpectedCost(new BigDecimal("0.01")));
 
-            assertEquals(new BigDecimal("0.000000045"), quote.estimatedCost());
-            assertEquals(new BigDecimal("0.09"), quote.maxCharge());
-            assertFalse(quote.expired(Instant.now()));
-            assertTrue(quote.expired(Instant.parse("2037-01-01T00:00:00Z")));
+            assertEquals("0.050000000", quote.amountUsd());
+            assertEquals("0.050000000", quote.amount());
+            assertEquals("USD", quote.currency());
+            assertEquals("estimate", quote.priceType());
+            assertEquals("1", quote.quantity());
+            assertTrue(quote.maxAmount().isEmpty());
+            assertTrue(quote.billingRoutes().isEmpty());
+
+            JsonNode sent = MAPPER.readTree(server.last("/jobs/quote").body());
+            assertEquals(2, sent.size(), "a quote prices model and input, nothing else: " + sent);
+            assertEquals(MODEL, sent.get("model").asText());
+            assertEquals("a paper-cut city", sent.get("input").get("prompt").asText());
         }
     }
 
     @Test
-    @DisplayName("expectedCost is sent as a plain decimal string, not 4.5E-8")
-    void expectedCostSerialization() throws Exception {
-        try (StubServer server = new StubServer()
-                .onData("/api/v1/jobs/quote", QUOTE)
-                .onData("/api/v1/jobs/createTask", ACCEPTED)) {
-            SparkRayClient client = server.client();
-            TaskQuote quote = client.quote(request());
-            client.createTask(request().withQuote(quote), "idem-key-1");
+    @DisplayName("a quote that fails with 503 is pricing unavailable")
+    void quotePricingUnavailable() throws Exception {
+        try (StubServer server = new StubServer().on("/api/v1/jobs/quote", (request, exchange) ->
+                respond(exchange, 503, "{\"code\":503,\"msg\":\"temporarily unavailable\",\"request_id\":\"req_q\"}",
+                        Map.of("Retry-After", "0")))) {
+            SparkRayApiException failure =
+                    assertThrows(SparkRayApiException.class, () -> server.client().quote(request()));
 
-            JsonNode sent = MAPPER.readTree(server.last("createTask").body());
-            assertEquals("qt_signed_token", sent.get("quoteId").asText());
-            assertTrue(sent.get("expectedCost").isTextual(), "amounts travel as strings, never as JSON numbers");
-            assertEquals("0.000000045", sent.get("expectedCost").asText());
+            assertEquals(SparkRayErrorKind.PRICING_UNAVAILABLE, failure.kind());
+            assertEquals("req_q", failure.requestId());
+            assertEquals(3, server.count("/jobs/quote"), "a quote is read-only and retried twice by default");
+        }
+    }
+
+    // ── create ──────────────────────────────────────────────────────────
+
+    @Test
+    @DisplayName("createTask posts to /v1/tasks, reads the 202 bare object and generates an Idempotency-Key")
+    void createUnified() throws Exception {
+        try (StubServer server = new StubServer().on("/v1/tasks", (request, exchange) ->
+                StubServer.respond(exchange, 202, ACCEPTED))) {
+            AcceptedTask accepted = server.client().createTask(request()
+                    .withCallBackUrl("https://hooks.example.test/sparkray")
+                    .withExpectedCost(new BigDecimal("0.000000045")), null);
+
+            assertEquals("sr_1", accepted.taskId());
+            assertEquals(TaskState.QUEUED, accepted.state());
+            assertEquals(new BigDecimal("0.050000000"), accepted.estimatedCost());
+            assertEquals(MODEL, accepted.model());
+            assertFalse(accepted.pendingVerification());
+
+            StubServer.Recorded sent = server.last("/v1/tasks");
+            assertEquals("POST", sent.method());
+            assertEquals("/v1/tasks", sent.path());
+            String key = sent.header("Idempotency-Key");
+            assertNotNull(key, "every create carries a key");
+            assertEquals(key, UUID.fromString(key).toString());
+
+            JsonNode body = MAPPER.readTree(sent.body());
+            assertEquals("https://hooks.example.test/sparkray", body.get("webhookUrl").asText());
+            assertFalse(body.has("callBackUrl"));
+            assertFalse(body.has("quoteId"));
+            assertTrue(body.get("expectedCost").isTextual(), "amounts travel as strings, never as JSON numbers");
+            assertEquals("0.000000045", body.get("expectedCost").asText());
         }
     }
 
     @Test
-    @DisplayName("a null callBackUrl is absent from the body rather than present and null")
-    void nullCallbackOmitted() throws Exception {
-        try (StubServer server = new StubServer().onData("/api/v1/jobs/createTask", ACCEPTED)) {
+    @DisplayName("a null webhook and expected cost are absent from the body")
+    void nullFieldsOmitted() throws Exception {
+        try (StubServer server = new StubServer().on("/v1/tasks", (request, exchange) ->
+                StubServer.respond(exchange, 202, ACCEPTED))) {
             server.client().createTask(request(), "idem-key-1");
 
-            JsonNode sent = MAPPER.readTree(server.last("createTask").body());
-            assertFalse(sent.has("callBackUrl"));
-            assertFalse(sent.has("quoteId"));
-            assertTrue(sent.has("model"));
-            assertTrue(sent.has("input"));
+            JsonNode body = MAPPER.readTree(server.last("/v1/tasks").body());
+            assertFalse(body.has("webhookUrl"));
+            assertFalse(body.has("expectedCost"));
+            assertTrue(body.has("model"));
+            assertTrue(body.has("input"));
+            assertEquals("idem-key-1", server.last("/v1/tasks").header("Idempotency-Key"));
         }
     }
 
     @Test
-    @DisplayName("a callBackUrl, once set, is sent")
-    void callbackSent() throws Exception {
-        try (StubServer server = new StubServer().onData("/api/v1/jobs/createTask", ACCEPTED)) {
-            server.client().createTask(request().withCallBackUrl("https://hooks.example.test/sparkray"), "k");
-
-            JsonNode sent = MAPPER.readTree(server.last("createTask").body());
-            assertEquals("https://hooks.example.test/sparkray", sent.get("callBackUrl").asText());
-        }
-    }
-
-    @Test
-    @DisplayName("50301 with an idempotency key is retried once; the key rides along")
-    void retriesWithAnIdempotencyKey() throws Exception {
-        AtomicInteger attempts = new AtomicInteger();
-        try (StubServer server = new StubServer().on("/api/v1/jobs/createTask", (request, exchange) -> {
-            if (attempts.incrementAndGet() == 1) {
-                serveUnavailable(exchange);
+    @DisplayName("a lost response is retried under the same key, and the server creates the task once")
+    void duplicateSubmitCreatesOnce() throws Exception {
+        Map<String, String> created = new ConcurrentHashMap<>();
+        List<String> keys = new ArrayList<>();
+        try (StubServer server = new StubServer().on("/v1/tasks", (request, exchange) -> {
+            String key = request.header("Idempotency-Key");
+            synchronized (keys) {
+                keys.add(key);
+            }
+            boolean first = created.putIfAbsent(key, "sr_1") == null;
+            if (first) {
+                // The task is created, but the answer is lost on the way back.
+                respond(exchange, 503, "", Map.of("Retry-After", "0"));
             } else {
-                StubServer.respond(exchange, 202, StubServer.envelope(ACCEPTED));
+                StubServer.respond(exchange, 202, ACCEPTED);
             }
         })) {
-            AcceptedTask accepted = server.client().createTask(request(), "idem-key-1");
+            AcceptedTask accepted = server.client().createTask(request(), null);
 
-            assertEquals(2, attempts.get(), "exactly one retry, not zero and not three");
-            assertEquals(TaskState.QUEUED, accepted.state());
-            assertEquals("task_123", accepted.taskId());
-            assertEquals("idem-key-1", server.last("createTask").header("Idempotency-Key"));
+            assertEquals("sr_1", accepted.taskId());
+            assertEquals(2, keys.size());
+            assertEquals(keys.get(0), keys.get(1), "a retry of one create reuses its key");
+            assertEquals(1, created.size(), "same key, same request: one task, one charge");
         }
     }
 
     @Test
-    @DisplayName("without an idempotency key the same failure is sent exactly once")
-    void neverRetriesWithoutAKey() throws Exception {
-        AtomicInteger attempts = new AtomicInteger();
-        try (StubServer server = new StubServer().on("/api/v1/jobs/createTask", (request, exchange) -> {
-            attempts.incrementAndGet();
-            serveUnavailable(exchange);
-        })) {
-            SparkRayApiException failure = assertThrows(SparkRayApiException.class,
-                    () -> server.client().createTask(request(), null));
-
-            assertEquals(1, attempts.get(),
-                    "a resend without a key can turn one lost response into a second paid generation");
-            assertFalse(server.last("createTask").hasHeader("Idempotency-Key"));
-            assertEquals(50301, failure.businessCode());
-            assertEquals(503, failure.httpStatus());
-            assertEquals("req_503", failure.requestId());
-            assertTrue(failure.retryAfter().isPresent());
-            assertTrue(failure.transientFailure());
-            assertTrue(failure.remediation().contains("usable deployment"));
-            assertTrue(failure.describe().contains("HTTP 503"));
-            assertTrue(failure.describe().contains("code 50301"));
-            assertTrue(failure.describe().contains("req_503"));
-        }
-    }
-
-    @Test
-    @DisplayName("40310 is an unverified email address, not a key or network problem")
-    void unverifiedEmail() {
-        SparkRayApiException unverified = new SparkRayApiException("x", 403, 40310, "r", null);
-        SparkRayApiException otherForbidden = new SparkRayApiException("x", 403, 40399, "r", null);
-
-        assertTrue(unverified.remediation().contains("verif"), unverified.remediation());
-        assertTrue(unverified.remediation().contains("email"), unverified.remediation());
-        assertFalse(unverified.remediation().equals(otherForbidden.remediation()),
-                "the generic 403 advice points at keys and IPs, which cannot fix this");
-        assertFalse(unverified.transientFailure());
-    }
-
-    @Test
-    @DisplayName("503 carries three different business codes, and each gets its own advice")
-    void businessCodesAreNotTheHttpStatus() {
-        SparkRayApiException dependency = new SparkRayApiException("x", 503, 503, "r", null);
-        SparkRayApiException noDeployment = new SparkRayApiException("x", 503, 50301, "r", null);
-        SparkRayApiException refunded = new SparkRayApiException("x", 503, 50302, "r", null);
-
-        assertTrue(dependency.remediation().contains("Retry-After"));
-        assertTrue(noDeployment.remediation().contains("another model"));
-        assertTrue(refunded.remediation().contains("already refunded"));
-        assertEquals(503, dependency.httpStatus());
-        assertEquals(503, noDeployment.httpStatus());
-        assertEquals(503, refunded.httpStatus());
-
-        // All three codes share HTTP 503, but the remedy differs - a distinction that used to live
-        // only in prose: the three assertions above pass against any wording, which is how 50302
-        // went on being treated as retryable for so long.
-        assertTrue(dependency.transientFailure(), "a bare 503 is transient");
-        assertTrue(noDeployment.transientFailure(), "50301 may resolve itself");
-        assertFalse(refunded.transientFailure(),
-                "retrying 50302 requires a fresh idempotency key - reusing the original only replays "
-                        + "the recorded failure");
-        assertTrue(refunded.remediation().contains("NEW Idempotency-Key"),
-                "the remedy must spell out the new key, or readers will resend it the way they would "
-                        + "resend a 503");
-    }
-
-    @Test
-    @DisplayName("a refunded 50302 is not resent under the same idempotency key")
-    void refundedFailureIsNotResentUnderTheSameKey() throws Exception {
-        // Pins the unit assertion above end to end: 50302 rides on a 503, and a transport layer
-        // that looks only at the status will retry it. Retrying does not charge twice, but all four
-        // attempts are doomed, and the final error reads as "we retried and it still failed",
-        // burying the actual remedy. 50301 is the control: that one should be retried.
-        for (int[] probe : new int[][] {{50302, 1}, {50301, 3}}) {
-            int code = probe[0];
-            int expected = probe[1];
-            AtomicInteger hits = new AtomicInteger();
-            try (StubServer server = new StubServer().on("/api/v1/jobs/recordInfo", (request, exchange) -> {
-                hits.incrementAndGet();
-                StubServer.respond(exchange, 503,
-                        "{\"code\":" + code + ",\"msg\":\"upstream\",\"data\":null,\"request_id\":\"r\"}");
-            })) {
-                SparkRayClient client = server.clientBuilder().maxRetries(2).build();
-                assertThrows(SparkRayException.class, () -> client.getTask("task_123"));
-                assertEquals(expected, hits.get(),
-                        code == 50302
-                                ? "a recorded failure was replayed verbatim"
-                                : "a transient failure that can resolve itself should be retried");
-            }
-        }
-    }
-
-    @Test
-    @DisplayName("a succeeded record whose asset is still pending does not end the wait")
-    void pendingAssetKeepsPolling() throws Exception {
-        AtomicInteger polls = new AtomicInteger();
-        try (StubServer server = new StubServer().on("/api/v1/jobs/recordInfo", (request, exchange) -> {
-            int n = polls.incrementAndGet();
-            String state = n == 1 ? "queued" : n == 2 ? "running" : "succeeded";
-            String pending = n == 3 ? "true" : "false";
-            String url = n == 3 ? "null" : "\"https://cdn.example.test/a.png?sig=x\"";
-            StubServer.respond(exchange, 200, StubServer.envelope("""
-                    {"taskId":"task_123","model":"publisher/model-2.0/text-to-image","state":"%s","cost":"0.09",
-                     "settled":%s,"createdAt":"2026-09-20T08:30:00Z","deadlineAt":"2026-09-20T09:00:00Z",
-                     "output":{"text":"a written answer","assets":[{"key":"out-0","url":%s,"mime":"image/png",
-                     "pending":%s,"unavailable":false,"width":1024,"height":1024,"bytes":812345}]},
-                     "retention":{"outputsExpireAt":"2026-10-04T08:30:00Z",
-                     "promptsExpireAt":"2026-10-20T08:30:00Z","source":"platform"}}"""
-                    .formatted(state, n >= 4 ? "true" : "false", url, pending)));
-        })) {
-            TaskRecord task = server.client().waitForTerminal("task_123");
-
-            assertEquals(4, polls.get(), "poll 3 said succeeded with a pending asset; stopping there hands back nothing");
-            assertEquals(TaskState.SUCCEEDED, task.state());
-            assertTrue(task.terminal());
-            assertTrue(task.succeeded());
-            assertTrue(task.settled());
-            assertEquals("a written answer", task.outputText().orElseThrow());
-            assertEquals("https://cdn.example.test/a.png?sig=x", task.assets().get(0).url().orElseThrow());
-            assertTrue(task.assets().get(0).readable());
-            assertEquals("platform", task.retention().source());
-            assertTrue(task.failure().isEmpty());
-            assertEquals("/api/v1/jobs/recordInfo?taskId=task_123", server.first("recordInfo").path());
-        }
-    }
-
-    @Test
-    @DisplayName("a state this release does not know stops the poll loop instead of spinning to the timeout")
-    void unknownStateStopsTheLoop() throws Exception {
-        try (StubServer server = new StubServer().onData("/api/v1/jobs/recordInfo", """
-                {"taskId":"task_123","model":"m","state":"quarantined","cost":"0","settled":false,
-                 "createdAt":"2026-09-20T08:30:00Z"}""")) {
-            SparkRayApiException failure = assertThrows(SparkRayApiException.class,
-                    () -> server.client().waitForTerminal("task_123", Duration.ofSeconds(5)));
-
-            assertTrue(failure.getMessage().contains("does not recognise"));
-        }
-    }
-
-    @Test
-    @DisplayName("giving up on the wait names the task, so the work can be reconciled rather than repeated")
-    void waitTimeoutCarriesTheTask() throws Exception {
-        // The clock is injected rather than slept through: the first read returns the start instant
-        // (which fixes the deadline) and every read after it returns an hour later, so the polling
-        // loop is already expired on entry. Squeezing a few tens of milliseconds out of a real clock
-        // would occasionally land on a different path - the last sub-millisecond of budget gets
-        // truncated to 0 by toMillis(), that lap's request timeout is sub-millisecond, and what
-        // comes back is a SparkRayTimeoutException. That is genuine client behaviour and is not being
-        // papered over here; it simply is not what this test measures.
-        AtomicInteger reads = new AtomicInteger();
-        Instant start = Instant.parse("2026-09-20T08:30:00Z");
-        java.time.Clock stepping = new java.time.Clock() {
-            @Override
-            public java.time.ZoneId getZone() {
-                return java.time.ZoneOffset.UTC;
-            }
-
-            @Override
-            public java.time.Clock withZone(java.time.ZoneId zone) {
-                return this;
-            }
-
-            @Override
-            public Instant instant() {
-                return reads.getAndIncrement() == 0 ? start : start.plus(Duration.ofHours(1));
-            }
-        };
-
-        try (StubServer server = new StubServer().onData("/api/v1/jobs/recordInfo", """
-                {"taskId":"task_123","model":"m","state":"running","cost":"0.09","settled":false,
-                 "createdAt":"2026-09-20T08:30:00Z"}""")) {
-            SparkRayClient client = server.clientBuilder().clock(stepping).build();
-            SparkRayWaitTimeoutException timeout = assertThrows(SparkRayWaitTimeoutException.class,
-                    () -> client.waitForTerminal("task_123", Duration.ofMinutes(1)));
-
-            assertEquals("task_123", timeout.taskId());
-            assertEquals(Duration.ofMinutes(1), timeout.timeout());
-            assertTrue(timeout.lastObserved().isEmpty(), "the budget was gone before the first poll");
-            assertTrue(timeout.getMessage().contains("task_123"));
-            assertEquals(0, server.recorded().size());
-        }
-    }
-
-    @Test
-    @DisplayName("a sub-second budget stops early instead of losing the task id")
-    void subSecondBudgetStillNamesTheTask() throws Exception {
-        // When the budget is nearly spent, do NOT issue another request.
-        //
-        // If one goes out, that lap's timeout is min(remaining, requestTimeout) - a near-zero value,
-        // and a Duration under one millisecond is truncated to 0 by toMillis(). That request is all
-        // but guaranteed to time out, and what it throws is SparkRayTimeoutException, which carries no
-        // taskId. The caller loses the task id at the exact moment it matters most, while the task
-        // keeps running and keeps being billed.
-        //
-        // What this test measures is the REQUEST COUNT: after stopping early there should be exactly
-        // one poll. The count is observable, whereas "which exception was thrown" cannot be tested
-        // when the stub server never actually times out.
-        AtomicInteger reads = new AtomicInteger();
-        Instant start = Instant.parse("2026-09-20T08:30:00Z");
-        java.time.Clock stepping = new java.time.Clock() {
-            @Override
-            public java.time.ZoneId getZone() {
-                return java.time.ZoneOffset.UTC;
-            }
-
-            @Override
-            public java.time.Clock withZone(java.time.ZoneId zone) {
-                return this;
-            }
-
-            @Override
-            public Instant instant() {
-                // The first three reads (computing the deadline, the while condition, and the
-                // first lap's remaining) return the start instant so the first lap goes out
-                // normally; after that it jumps to 400 milliseconds left, forcing the early stop.
-                return reads.getAndIncrement() <= 2 ? start : start.plusMillis(59_600);
-            }
-        };
-
-        try (StubServer server = new StubServer().onData("/api/v1/jobs/recordInfo", """
-                {"taskId":"task_123","model":"m","state":"running","cost":"0.09","settled":false,
-                 "createdAt":"2026-09-20T08:30:00Z"}""")) {
-            SparkRayClient client = server.clientBuilder().clock(stepping).build();
-            SparkRayWaitTimeoutException timeout = assertThrows(SparkRayWaitTimeoutException.class,
-                    () -> client.waitForTerminal("task_123", Duration.ofMinutes(1)));
-
-            assertEquals("task_123", timeout.taskId(), "the wait timeout must carry the task id");
-            assertEquals(1, server.recorded().size(),
-                    "a sub-second budget must not buy one more doomed request");
-        }
-    }
-
-    @Test
-    @DisplayName("a polling request that times out does not end the wait")
-    void aPollingTimeoutDoesNotEndTheWait() throws Exception {
-        // This pins the shape the test above cannot catch.
-        //
-        // That one covers "not enough budget for a round trip", which the MIN_POLL_BUDGET early stop
-        // handles. What it does not cover is this: ten minutes of budget remain, and this single
-        // attempt still stalls for the full requestTimeout. Before the fix it would
-        //   - give up after a single poll, voiding ten minutes of budget over one piece of network
-        //     turbulence, and
-        //   - throw the SparkRayTimeoutException from callForData, which carries no taskId.
-        // The task is still running and still being billed at that point, and the caller holds
-        // nothing that could lead them back to it.
-        //
-        // The measure is "did the later successful poll come through", which is more direct than
-        // "does the exception carry a taskId": a wait is supposed to survive one timed-out poll.
-        // Python had the identical hole and was fixed the same day.
-        AtomicInteger polls = new AtomicInteger();
-        try (StubServer server = new StubServer().on("/api/v1/jobs/recordInfo", (request, exchange) -> {
-            if (polls.incrementAndGet() == 1) {
-                // Stall the first attempt to force a genuine local timeout (the client gives up
-                // after 150 milliseconds).
-                try {
-                    Thread.sleep(600L);
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                }
-            }
-            StubServer.respond(exchange, 200, StubServer.envelope("""
-                    {"taskId":"task_123","model":"m","state":"succeeded","cost":"0.09","settled":true,
-                     "createdAt":"2026-09-20T08:30:00Z"}"""));
-        })) {
-            SparkRayClient client = server.clientBuilder()
-                    .requestTimeout(Duration.ofMillis(150))
-                    .maxRetries(0)
-                    .build();
-
-            TaskRecord finished = client.waitForTerminal("task_123", Duration.ofMinutes(10));
-
-            assertEquals(TaskState.SUCCEEDED, finished.state(),
-                    "a wait must survive one timed-out poll and read the next one");
-            assertTrue(polls.get() >= 2,
-                    "one timed-out poll ended the whole wait - while budget remains it must keep polling");
-        }
-    }
-
-    @Test
-    @DisplayName("the give-up exception hands back the last record it saw")
-    void waitTimeoutKeepsTheLastRecord() {
-        TaskRecord last = new TaskRecord("task_123", null, "m", TaskState.RUNNING, null, null, null, null,
-                new BigDecimal("0.09"), false, Instant.parse("2026-09-20T08:30:00Z"), null, null,
-                null, null, null, null);
-        SparkRayWaitTimeoutException timeout =
-                new SparkRayWaitTimeoutException("task_123", Duration.ofMinutes(10), last);
-
-        assertEquals(TaskState.RUNNING, timeout.lastObserved().orElseThrow().state());
-        assertEquals("task_123", timeout.taskId());
-    }
-
-    @Test
-    @DisplayName("purge sends no idempotency header, because the task id is already the key")
-    void purge() throws Exception {
-        try (StubServer server = new StubServer().onData("/api/v1/jobs/purge", """
-                {"taskId":"task_123","contentState":"purged","purgedAt":"2026-09-20T10:00:00Z",
-                 "contentRemovedBy":"user","billingRetained":true,"mediaDeletionPending":true}""")) {
-            PurgeResult purged = server.client().purgeTask("task_123");
-
-            assertTrue(purged.purged());
-            assertTrue(purged.billingRetained(), "destroying content never touches the ledger");
-            assertTrue(purged.mediaDeletionPending());
-            assertFalse(server.first("purge").hasHeader("Idempotency-Key"));
-            assertEquals("POST", server.first("purge").method());
-        }
-    }
-
-    @Test
-    @DisplayName("retryTask names its source task")
-    void retryTask() throws Exception {
-        try (StubServer server = new StubServer().onData("/api/v1/jobs/retry", """
-                {"taskId":"task_456","state":"queued","estimatedCost":"0.09","sourceTaskId":"task_123"}""")) {
-            AcceptedTask retried = server.client().retryTask("task_123", "idem-retry-1");
-
-            assertEquals("task_123", retried.sourceTask().orElseThrow());
-            assertEquals("task_456", retried.taskId());
-            assertEquals("idem-retry-1", server.first("retry").header("Idempotency-Key"));
-        }
-    }
-
-    @Test
-    @DisplayName("an envelope that is not the documented shape is a protocol failure, not an API failure")
-    void nonEnvelopeResponse() throws Exception {
-        try (StubServer server = new StubServer().on("/api/v1/jobs/quote",
-                (request, exchange) -> StubServer.respond(exchange, 200, "<html>captive portal</html>"))) {
-            assertThrows(SparkRayProtocolException.class, () -> server.client().quote(request()));
-        }
-    }
-
-    @Test
-    @DisplayName("quote asks for a price and therefore never carries the previous one")
-    void quoteDoesNotCarryTheOldQuote() throws Exception {
-        try (StubServer server = new StubServer().onData("/api/v1/jobs/quote", QUOTE)) {
-            SparkRayClient client = server.client();
-            // The most natural thing to write on the caller's side: take a quote, bind it with
-            // withQuote(...), have createTask fail (40901 or otherwise), then re-quote from the SAME
-            // request variable - which by now is already carrying the previous quote.
-            CreateTaskRequest bound = request().withQuote(client.quote(request()))
-                    .withCallBackUrl("https://hooks.example.test/sparkray");
-            client.quote(bound);
-
-            JsonNode sent = MAPPER.readTree(server.last("quote").body());
-            assertFalse(sent.has("quoteId"),
-                    "this would ask for a quote while carrying an old price, and a quote exists "
-                            + "precisely to discover that the price moved");
-            assertFalse(sent.has("expectedCost"));
-            assertEquals("publisher/model-2.0/text-to-image", sent.get("model").asText());
-            assertTrue(sent.has("input"));
-            assertEquals("https://hooks.example.test/sparkray", sent.get("callBackUrl").asText(),
-                    "the callback is validated at admission, so it is part of what gets priced");
-        }
-    }
-
-    @Test
-    @DisplayName("retention rides along as X-SparkRay-Retention, in whole seconds, with no local ceiling")
-    void retentionHeader() throws Exception {
-        try (StubServer server = new StubServer().onData("/api/v1/jobs/createTask", ACCEPTED)) {
-            SparkRayClient client = server.client();
-
-            client.createTask(request(), "k1", Duration.ofHours(2));
-            assertEquals("7200", server.last("createTask").header("X-SparkRay-Retention"));
-
-            client.createTask(request(), "k2", Duration.ZERO);
-            assertEquals("0", server.last("createTask").header("X-SparkRay-Retention"),
-                    "0 is a meaningful value - destroy the output as soon as it reaches a terminal "
-                            + "state - and not the absence of a setting");
-
-            client.createTask(request(), "k3");
-            assertFalse(server.last("createTask").hasHeader("X-SparkRay-Retention"),
-                    "omitting it defers to the account setting instead of letting the client invent "
-                            + "a default");
-
-            // The ceiling is deliberately not checked locally: only the server knows the platform
-            // limit, and copying it into the client buries a constant that will expire and will
-            // eventually reject, on the server's behalf, a value the server would have accepted.
-            // Anything over the limit is clamped server-side, and the value that actually took
-            // effect is read back from TaskRecord.retention.
-            client.createTask(request(), "k4", Duration.ofDays(3650));
-            assertEquals("315360000", server.last("createTask").header("X-SparkRay-Retention"));
-
-            assertThrows(IllegalArgumentException.class,
-                    () -> client.createTask(request(), "k5", Duration.ofSeconds(-1)));
-            assertThrows(IllegalArgumentException.class,
-                    () -> client.createTask(request(), "k6", Duration.ofMillis(1500)),
-                    "1500 milliseconds does not mean 1 second; truncating would be a silent "
-                            + "shortening, and this header governs exactly when content is destroyed");
-        }
-    }
-
-    @Test
-    @DisplayName("a retention header does not turn a keyless submission into a retryable one")
-    void retentionDoesNotEnableRetries() throws Exception {
-        AtomicInteger attempts = new AtomicInteger();
-        try (StubServer server = new StubServer().on("/api/v1/jobs/createTask", (request, exchange) -> {
-            attempts.incrementAndGet();
-            serveUnavailable(exchange);
-        })) {
-            assertThrows(SparkRayException.class,
-                    () -> server.client().createTask(request(), null, Duration.ofHours(1)));
-
-            assertEquals(1, attempts.get(),
-                    "shortening retention does not make a resend safe - whether it may be resent "
-                            + "depends solely on the idempotency key");
-            assertEquals("3600", server.last("createTask").header("X-SparkRay-Retention"));
-        }
-    }
-
-    @Test
-    @DisplayName("run spends one budget on both legs, not one budget on each")
-    void runSubtractsTheSubmissionFromTheWaitBudget() throws Exception {
-        // The clock only advances while the stub server handles a request, so every elapsed span is
-        // exact and assertable. Task creation consumes 55 seconds, which should leave polling with
-        // five - not the full sixty.
-        Instant start = Instant.parse("2026-09-20T08:30:00Z");
-        java.util.concurrent.atomic.AtomicReference<Instant> now =
-                new java.util.concurrent.atomic.AtomicReference<>(start);
-        java.time.Clock advancing = new java.time.Clock() {
-            @Override
-            public java.time.ZoneId getZone() {
-                return java.time.ZoneOffset.UTC;
-            }
-
-            @Override
-            public java.time.Clock withZone(java.time.ZoneId zone) {
-                return this;
-            }
-
-            @Override
-            public Instant instant() {
-                return now.get();
-            }
-        };
-
-        AtomicInteger polls = new AtomicInteger();
-        try (StubServer server = new StubServer()
-                .on("/api/v1/jobs/createTask", (request, exchange) -> {
-                    now.set(start.plusSeconds(55));
-                    StubServer.respond(exchange, 202, StubServer.envelope(ACCEPTED));
-                })
-                .on("/api/v1/jobs/recordInfo", (request, exchange) -> {
-                    polls.incrementAndGet();
-                    now.set(now.get().plusSeconds(2));
-                    StubServer.respond(exchange, 200, StubServer.envelope("""
-                            {"taskId":"task_123","model":"m","state":"running","cost":"0.09","settled":false,
-                             "createdAt":"2026-09-20T08:30:00Z"}"""));
-                })) {
-            SparkRayClient client = server.clientBuilder()
-                    .clock(advancing)
-                    .waitTimeout(Duration.ofSeconds(60))
-                    .build();
-
-            SparkRayWaitTimeoutException timeout =
-                    assertThrows(SparkRayWaitTimeoutException.class, () -> client.run(request(), "idem-run-1"));
-
-            assertEquals(Duration.ofSeconds(5), timeout.timeout(),
-                    "run's ceiling is waitTimeout itself, not submission time plus waitTimeout - "
-                            + "time spent creating the task must come out of the wait budget");
-            assertEquals(3, polls.get(),
-                    "a five-second budget at two seconds per lap affords exactly three polls");
-            assertEquals("task_123", timeout.taskId());
-            assertTrue(timeout.lastObserved().isPresent());
-        }
-    }
-
-    @Test
-    @DisplayName("a budget already gone at acceptance still names the task that is now running")
-    void runOutOfBudgetAtAcceptanceStillNamesTheTask() throws Exception {
-        // The most dangerous cell of all: the task exists, the funds are held, and the budget runs
-        // out at exactly that moment. Throwing a timeout without a taskId here strands a charge that
-        // is actively accruing.
-        Instant start = Instant.parse("2026-09-20T08:30:00Z");
-        java.util.concurrent.atomic.AtomicReference<Instant> now =
-                new java.util.concurrent.atomic.AtomicReference<>(start);
-        java.time.Clock advancing = new java.time.Clock() {
-            @Override
-            public java.time.ZoneId getZone() {
-                return java.time.ZoneOffset.UTC;
-            }
-
-            @Override
-            public java.time.Clock withZone(java.time.ZoneId zone) {
-                return this;
-            }
-
-            @Override
-            public Instant instant() {
-                return now.get();
-            }
-        };
-
-        try (StubServer server = new StubServer()
-                .on("/api/v1/jobs/createTask", (request, exchange) -> {
-                    now.set(start.plusSeconds(61));
-                    StubServer.respond(exchange, 202, StubServer.envelope(ACCEPTED));
-                })
-                .on("/api/v1/jobs/recordInfo", (request, exchange) -> {
-                    // This call should never happen. It still advances the clock so that the
-                    // counter-proof fails cleanly: with a frozen clock, reverting to the old
-                    // implementation (waiting out the full waitTimeout) would leave the polling
-                    // loop's deadline permanently out of reach, and the test would hang rather than
-                    // fail - a test that hangs proves nothing, it just drags CI to its timeout.
-                    now.set(now.get().plusSeconds(2));
-                    StubServer.respond(exchange, 200, StubServer.envelope("""
-                            {"taskId":"task_123","model":"m","state":"running","cost":"0.09","settled":false,
-                             "createdAt":"2026-09-20T08:30:00Z"}"""));
-                })) {
-            SparkRayClient client = server.clientBuilder()
-                    .clock(advancing)
-                    .waitTimeout(Duration.ofSeconds(60))
-                    .build();
-
-            SparkRayWaitTimeoutException timeout =
-                    assertThrows(SparkRayWaitTimeoutException.class, () -> client.run(request(), "idem-run-2"));
-
-            assertEquals("task_123", timeout.taskId(),
-                    "the task is running and billing; its id is the only thing that leads back to it");
-            assertEquals(Duration.ofSeconds(60), timeout.timeout(),
-                    "what is reported is the budget the caller set");
-            assertEquals(0, server.count("recordInfo"),
-                    "once the budget is gone there must be no further poll doomed to time out");
-        }
-    }
-
-    @Test
-    @DisplayName("an idempotency key longer than the contract allows is refused before the call")
+    @DisplayName("a blank or over-long key is refused before any request; 255 characters is accepted")
     void idempotencyKeyBounds() throws Exception {
-        try (StubServer server = new StubServer().onData("/api/v1/jobs/createTask", ACCEPTED)) {
+        try (StubServer server = new StubServer().on("/v1/tasks", (request, exchange) ->
+                StubServer.respond(exchange, 202, ACCEPTED))) {
             SparkRayClient client = server.client();
-            assertThrows(IllegalArgumentException.class, () -> client.createTask(request(), "k".repeat(129)));
-            assertThrows(IllegalArgumentException.class, () -> client.createTask(request(), "bad\r\nkey"));
-            assertEquals(0, server.count("createTask"), "neither one reached the network");
+
+            assertThrows(IllegalArgumentException.class, () -> client.createTask(request(), "  "));
+            assertThrows(IllegalArgumentException.class, () -> client.createTask(request(), "a\nb"));
+            assertThrows(IllegalArgumentException.class, () -> client.createTask(request(), "k".repeat(256)));
+            assertEquals(0, server.recorded().size());
+
+            client.createTask(request(), "k".repeat(255));
+            assertEquals("k".repeat(255), server.last("/v1/tasks").header("Idempotency-Key"));
+        }
+    }
+
+    // ── both error dialects ─────────────────────────────────────────────
+
+    @Test
+    @DisplayName("a /v1 error is parsed into status, type, code, message and request ID, and refined by message")
+    void unifiedErrorDialect() throws Exception {
+        AtomicInteger attempts = new AtomicInteger();
+        try (StubServer server = createAnswering(402,
+                unifiedError("api_error", "task_creation_failed", "insufficient balance"), attempts)) {
+            SparkRayApiException failure =
+                    assertThrows(SparkRayApiException.class, () -> server.client().createTask(request(), null));
+
+            assertEquals(402, failure.httpStatus());
+            assertEquals(0, failure.businessCode());
+            assertEquals("api_error", failure.errorType().orElseThrow());
+            assertEquals("task_creation_failed", failure.errorCode().orElseThrow());
+            assertEquals("insufficient balance", failure.getMessage());
+            assertEquals("req_unified", failure.requestId());
+            assertEquals(SparkRayErrorKind.INSUFFICIENT_BALANCE, failure.kind());
+            assertEquals(1, attempts.get(), "a 402 is never retried");
+        }
+    }
+
+    @Test
+    @DisplayName("409 price changed, 409 idempotency conflict and 429 too many active tasks are typed and not retried")
+    void unifiedConflictsAndConcurrency() throws Exception {
+        Object[][] cases = {
+            {409, "review the updated price", SparkRayErrorKind.PRICE_CHANGED},
+            {409, "use a new idempotency key for a different request", SparkRayErrorKind.IDEMPOTENCY_CONFLICT},
+            {429, "too many active tasks, wait for a running task to finish", SparkRayErrorKind.CONCURRENCY_LIMIT},
+            {503, "pricing is temporarily unavailable; please retry shortly", SparkRayErrorKind.PRICING_UNAVAILABLE},
+        };
+        for (Object[] c : cases) {
+            AtomicInteger attempts = new AtomicInteger();
+            int status = (Integer) c[0];
+            try (StubServer server = createAnswering(status,
+                    unifiedError("api_error", "task_creation_failed", (String) c[1]), attempts)) {
+                SparkRayApiException failure = assertThrows(SparkRayApiException.class,
+                        () -> server.client().createTask(request(), null));
+
+                assertEquals(c[2], failure.kind(), (String) c[1]);
+                assertEquals(status == 503 ? 3 : 1, attempts.get(), (String) c[1]);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("401, 403, 404 and 429 rate limit map from the unified error.code")
+    void unifiedCodes() throws Exception {
+        Object[][] cases = {
+            {401, "authentication_error", "invalid_api_key", SparkRayErrorKind.AUTHENTICATION, 1},
+            {403, "permission_error", "forbidden", SparkRayErrorKind.PERMISSION, 1},
+            {404, "invalid_request_error", "not_found", SparkRayErrorKind.NOT_FOUND, 1},
+            {429, "rate_limit_error", "rate_limit_exceeded", SparkRayErrorKind.RATE_LIMIT, 3},
+        };
+        for (Object[] c : cases) {
+            AtomicInteger attempts = new AtomicInteger();
+            try (StubServer server = createAnswering((Integer) c[0],
+                    unifiedError((String) c[1], (String) c[2], "refused"), attempts)) {
+                SparkRayApiException failure = assertThrows(SparkRayApiException.class,
+                        () -> server.client().getTask("sr_1"));
+
+                assertEquals(c[3], failure.kind(), (String) c[2]);
+                assertEquals(c[4], attempts.get(), (String) c[2]);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("job-surface business codes are typed, and 42901 is surfaced at once despite HTTP 429")
+    void jobDialect() throws Exception {
+        Object[][] cases = {
+            {402, 40201, SparkRayErrorKind.INSUFFICIENT_BALANCE},
+            {402, 40202, SparkRayErrorKind.SPEND_CAP_EXCEEDED},
+            {403, 40301, SparkRayErrorKind.MODEL_NOT_ALLOWED},
+            {409, 40901, SparkRayErrorKind.PRICE_CHANGED},
+            {429, 42901, SparkRayErrorKind.CONCURRENCY_LIMIT},
+        };
+        for (Object[] c : cases) {
+            int status = (Integer) c[0];
+            int code = (Integer) c[1];
+            try (StubServer server = new StubServer().on("/api/v1/jobs/retry", (request, exchange) ->
+                    respond(exchange, status, "{\"code\":" + code + ",\"msg\":\"refused\",\"request_id\":\"req_job\"}",
+                            Map.of("Retry-After", "0")))) {
+                SparkRayApiException failure = assertThrows(SparkRayApiException.class,
+                        () -> server.client().retryTask("sr_1", null));
+
+                assertEquals(c[2], failure.kind());
+                assertEquals(code, failure.businessCode());
+                assertEquals("req_job", failure.requestId());
+                assertEquals(1, server.count("/jobs/retry"), "code " + code + " is never retried");
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("a Retry-After above 60 seconds is surfaced instead of slept through")
+    void longRetryAfterSurfaces() throws Exception {
+        try (StubServer server = new StubServer().on("/v1/tasks", (request, exchange) ->
+                respond(exchange, 503, unifiedError("api_error", "unavailable", "temporarily unavailable"),
+                        Map.of("Retry-After", "120")))) {
+            SparkRayApiException failure = assertThrows(SparkRayApiException.class,
+                    () -> server.client().getTask("sr_1"));
+
+            assertEquals(Duration.ofSeconds(120), failure.retryAfter().orElseThrow());
+            assertEquals(1, server.recorded().size());
+        }
+    }
+
+    // ── read, wait, list, purge, retry ──────────────────────────────────
+
+    @Test
+    @DisplayName("getTask reads /v1/tasks/{id}; review_pending is not a failure and not terminal")
+    void reviewPending() throws Exception {
+        try (StubServer server = new StubServer().on("/v1/tasks/", (request, exchange) ->
+                StubServer.respond(exchange, 200, task("queued", false, "\"errorCode\":\"review_pending\"")))) {
+            TaskRecord record = server.client().getTask("sr_1");
+
+            assertEquals("/v1/tasks/sr_1", server.last("/v1/tasks/").path());
+            assertTrue(record.reviewPending());
+            assertFalse(record.terminal());
+            assertTrue(record.failure().isEmpty(), "being verified is not a failure");
+            assertEquals(TaskErrorCode.REVIEW_PENDING, record.errorCode());
+        }
+    }
+
+    @Test
+    @DisplayName("the wait polls through review_pending and a transient 503 to the terminal record")
+    void waitThroughReviewAndTransientFailure() throws Exception {
+        AtomicInteger polls = new AtomicInteger();
+        try (StubServer server = new StubServer().on("/v1/tasks/", (request, exchange) -> {
+            int n = polls.incrementAndGet();
+            if (n == 1) {
+                StubServer.respond(exchange, 200, task("queued", false, "\"errorCode\":\"review_pending\""));
+            } else if (n <= 4) {
+                // Three 503s in a row exhaust one getTask's retries; the wait keeps going.
+                respond(exchange, 503, unifiedError("api_error", "unavailable", "unavailable"),
+                        Map.of("Retry-After", "0"));
+            } else {
+                StubServer.respond(exchange, 200, task("succeeded", true, "\"completedAt\":\"2026-12-12T10:01:00Z\""));
+            }
+        })) {
+            TaskRecord done = server.client().waitForTerminal("sr_1");
+
+            assertTrue(done.succeeded());
+            assertTrue(done.settled());
+            assertEquals(5, polls.get());
+        }
+    }
+
+    @Test
+    @DisplayName("giving up on the wait names the task and hands back the last record")
+    void waitTimeoutCarriesTheTaskId() throws Exception {
+        try (StubServer server = new StubServer().on("/v1/tasks/", (request, exchange) ->
+                StubServer.respond(exchange, 200, task("running", false, null)))) {
+            SparkRayWaitTimeoutException timedOut = assertThrows(SparkRayWaitTimeoutException.class,
+                    () -> server.client().waitForTerminal("sr_1", Duration.ofMillis(1500)));
+
+            assertEquals("sr_1", timedOut.taskId());
+            assertEquals(SparkRayErrorKind.WAIT_TIMEOUT, timedOut.kind());
+            assertEquals(TaskState.RUNNING, timedOut.lastObserved().orElseThrow().state());
+        }
+    }
+
+    @Test
+    @DisplayName("a non-transient poll failure ends the wait at once")
+    void waitStopsOnNotFound() throws Exception {
+        try (StubServer server = new StubServer().on("/v1/tasks/", (request, exchange) ->
+                StubServer.respond(exchange, 404, unifiedError("invalid_request_error", "not_found", "not found")))) {
+            SparkRayApiException failure = assertThrows(SparkRayApiException.class,
+                    () -> server.client().waitForTerminal("sr_gone"));
+
+            assertEquals(SparkRayErrorKind.NOT_FOUND, failure.kind());
+            assertEquals(1, server.recorded().size());
+        }
+    }
+
+    @Test
+    @DisplayName("listTasks reads the unified list shape, and listAllTasks follows next_cursor to the end")
+    void listAndWalk() throws Exception {
+        String one = task("succeeded", true, null);
+        String two = one.replace("sr_1", "sr_2");
+        try (StubServer server = new StubServer().on("/v1/tasks", (request, exchange) -> {
+            boolean second = request.path().contains("cursor=c2");
+            String body = second
+                    ? "{\"object\":\"list\",\"data\":[" + two + "],\"has_more\":false,\"next_cursor\":\"\"}"
+                    : "{\"object\":\"list\",\"data\":[" + one + "],\"has_more\":true,\"next_cursor\":\"c2\"}";
+            StubServer.respond(exchange, 200, body);
+        })) {
+            SparkRayClient client = server.client();
+            TaskPage first = client.listTasks(TaskFilter.all().withLimit(1));
+
+            assertEquals(List.of("sr_1"), first.taskIds());
+            assertTrue(first.hasMore());
+            assertEquals("c2", first.nextCursor());
+            assertTrue(server.first("/v1/tasks").path().startsWith("/v1/tasks?"));
+            assertTrue(server.first("/v1/tasks").path().contains("limit=1"));
+
+            TaskPage last = client.listTasks(TaskFilter.all().withCursor("c2"));
+            assertFalse(last.hasMore());
+            assertNull(last.nextCursor(), "an empty next_cursor means there is no next page");
+
+            List<String> all = new ArrayList<>();
+            for (TaskSummary summary : client.listAllTasks(TaskFilter.all())) {
+                all.add(summary.taskId());
+            }
+            assertEquals(List.of("sr_1", "sr_2"), all);
+        }
+    }
+
+    @Test
+    @DisplayName("purge is DELETE /v1/tasks/{id}/content and keeps billing")
+    void purge() throws Exception {
+        try (StubServer server = new StubServer().on("/v1/tasks/", (request, exchange) ->
+                StubServer.respond(exchange, 200, """
+                        {"taskId":"sr_1","contentState":"purged","contentRemovedBy":"user",
+                         "purgedAt":"2026-12-12T11:00:00Z","billingRetained":true,"mediaDeletionPending":false}""")))
+        {
+            PurgeResult result = server.client().purgeTask("sr_1");
+
+            StubServer.Recorded sent = server.last("/v1/tasks/");
+            assertEquals("DELETE", sent.method());
+            assertEquals("/v1/tasks/sr_1/content", sent.path());
+            assertFalse(sent.hasHeader("Idempotency-Key"));
+            assertEquals("purged", result.contentState());
+            assertTrue(result.billingRetained());
+        }
+    }
+
+    @Test
+    @DisplayName("retryTask names its source task, always carries a key and sends expectedCost as a string")
+    void retryTask() throws Exception {
+        try (StubServer server = new StubServer().onData("/api/v1/jobs/retry",
+                "{\"taskId\":\"sr_2\",\"sourceTaskId\":\"sr_1\",\"state\":\"queued\",\"estimatedCost\":\"0.05\"}")) {
+            AcceptedTask retried = server.client().retryTask("sr_1", null, new BigDecimal("0.050000000"));
+
+            assertEquals("sr_2", retried.taskId());
+            assertEquals("sr_1", retried.sourceTask().orElseThrow());
+            StubServer.Recorded sent = server.last("/jobs/retry");
+            assertNotNull(sent.header("Idempotency-Key"));
+            JsonNode body = MAPPER.readTree(sent.body());
+            assertEquals("sr_1", body.get("taskId").asText());
+            assertEquals("0.050000000", body.get("expectedCost").asText());
+            assertThrows(IllegalArgumentException.class,
+                    () -> server.client().retryTask("sr_1", null, BigDecimal.ZERO));
+        }
+    }
+
+    // ── the guarded run ─────────────────────────────────────────────────
+
+    private static StubServer runServer(String quote, int createStatus, String createBody, String finalState)
+            throws IOException {
+        return new StubServer()
+                .onData("/api/v1/jobs/quote", quote)
+                .on("/v1/tasks", (request, exchange) -> {
+                    if ("POST".equals(request.method())) {
+                        StubServer.respond(exchange, createStatus, createBody);
+                    } else {
+                        StubServer.respond(exchange, 200, task(finalState, true,
+                                "failed".equals(finalState)
+                                        ? "\"errorCode\":\"generation_failed\",\"errorMessage\":\"no result\""
+                                        : null));
+                    }
+                });
+    }
+
+    private static long creates(StubServer server) {
+        return server.recorded().stream()
+                .filter(r -> "POST".equals(r.method()) && r.path().equals("/v1/tasks"))
+                .count();
+    }
+
+    @Test
+    @DisplayName("run quotes, checks, creates with expectedCost exactly as quoted, and waits")
+    void runUsableQuote() throws Exception {
+        try (StubServer server = runServer(QUOTE, 202, ACCEPTED, "succeeded")) {
+            TaskRecord done = server.client().run(request(), new BigDecimal("0.10"));
+
+            assertTrue(done.succeeded());
+            assertEquals(1, creates(server));
+            JsonNode body = MAPPER.readTree(server.first("/v1/tasks").body());
+            assertEquals("0.050000000", body.get("expectedCost").asText());
+            assertTrue(server.recorded().get(0).path().endsWith("/jobs/quote"), "the free quote comes first");
+        }
+    }
+
+    @Test
+    @DisplayName("run fails closed on a missing, empty, zero, negative or malformed amount: nothing is created")
+    void runFailsClosed() throws Exception {
+        String[] quotes = {
+            "{\"model\":\"m\",\"currency\":\"USD\"}",
+            "{\"model\":\"m\",\"amountUsd\":\"\",\"amount\":\"\"}",
+            "{\"model\":\"m\",\"amountUsd\":\"0\",\"amount\":\"0\"}",
+            "{\"model\":\"m\",\"amountUsd\":\"-0.05\",\"amount\":\"-0.05\"}",
+            "{\"model\":\"m\",\"amountUsd\":\"abc\",\"amount\":\"abc\"}",
+        };
+        for (String quote : quotes) {
+            try (StubServer server = runServer(quote, 202, ACCEPTED, "succeeded")) {
+                SparkRaySpendGuardException refused = assertThrows(SparkRaySpendGuardException.class,
+                        () -> server.client().run(request(), new BigDecimal("1")));
+
+                assertEquals(SparkRayErrorKind.QUOTE_UNUSABLE, refused.kind(), quote);
+                assertEquals(0, creates(server), quote);
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("run refuses a worst case above the ceiling, using maxAmountUsd when it is higher")
+    void runOverCeiling() throws Exception {
+        String quote = QUOTE.replace("\"priceType\":\"estimate\"", "\"priceType\":\"estimate\",\"maxAmountUsd\":\"0.200000000\"");
+        try (StubServer server = runServer(quote, 202, ACCEPTED, "succeeded")) {
+            SparkRaySpendGuardException refused = assertThrows(SparkRaySpendGuardException.class,
+                    () -> server.client().run(request(), new BigDecimal("0.10")));
+
+            assertEquals(SparkRayErrorKind.BUDGET_EXCEEDED, refused.kind());
+            assertEquals(new BigDecimal("0.200000000"), refused.worstCaseUsd().orElseThrow());
+            assertEquals(0, creates(server));
+        }
+    }
+
+    @Test
+    @DisplayName("run stops on a 503 quote: a guard that cannot be evaluated blocks the spend")
+    void runPricingUnavailable() throws Exception {
+        try (StubServer server = new StubServer()
+                .on("/api/v1/jobs/quote", (request, exchange) -> respond(exchange, 503,
+                        "{\"code\":503,\"msg\":\"pricing unavailable\"}", Map.of("Retry-After", "0")))
+                .on("/v1/tasks", (request, exchange) -> StubServer.respond(exchange, 202, ACCEPTED))) {
+            SparkRayApiException failure = assertThrows(SparkRayApiException.class,
+                    () -> server.client().run(request(), new BigDecimal("1")));
+
+            assertEquals(SparkRayErrorKind.PRICING_UNAVAILABLE, failure.kind());
+            assertEquals(0, creates(server));
+        }
+    }
+
+    @Test
+    @DisplayName("run raises price changed on the create's 409 and never resubmits")
+    void runPriceChanged() throws Exception {
+        try (StubServer server = runServer(QUOTE, 409,
+                unifiedError("api_error", "task_creation_failed", "review the updated price"), "succeeded")) {
+            SparkRayApiException failure = assertThrows(SparkRayApiException.class,
+                    () -> server.client().run(request(), new BigDecimal("1")));
+
+            assertEquals(SparkRayErrorKind.PRICE_CHANGED, failure.kind());
+            assertEquals(1, creates(server), "never auto-resubmit at a higher price");
+        }
+    }
+
+    @Test
+    @DisplayName("run raises task failed with the record's code, message and settlement")
+    void runTaskFailed() throws Exception {
+        try (StubServer server = runServer(QUOTE, 202, ACCEPTED, "failed")) {
+            SparkRayTaskFailedException failed = assertThrows(SparkRayTaskFailedException.class,
+                    () -> server.client().run(request(), new BigDecimal("1")));
+
+            assertEquals("sr_1", failed.taskId());
+            assertEquals(SparkRayErrorKind.TASK_FAILED, failed.kind());
+            assertEquals(TaskErrorCode.GENERATION_FAILED, failed.errorCode().orElseThrow());
+            assertEquals("no result", failed.errorMessage().orElseThrow());
+            assertTrue(failed.settled());
+        }
+    }
+
+    @Test
+    @DisplayName("run refuses a missing or non-positive ceiling before any request")
+    void runNeedsACeiling() throws Exception {
+        try (StubServer server = runServer(QUOTE, 202, ACCEPTED, "succeeded")) {
+            SparkRayClient client = server.client();
+
+            assertThrows(NullPointerException.class, () -> client.run(request(), null));
+            assertThrows(IllegalArgumentException.class, () -> client.run(request(), BigDecimal.ZERO));
+            assertEquals(0, server.recorded().size());
         }
     }
 }

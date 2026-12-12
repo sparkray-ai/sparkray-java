@@ -18,4 +18,14 @@ public sealed class SparkRayTransportException extends SparkRayException
     public SparkRayTransportException(String message, Throwable cause) {
         super(message, cause);
     }
+
+    /**
+     * {@link SparkRayErrorKind#TRANSPORT}.
+     *
+     * @return {@link SparkRayErrorKind#TRANSPORT}
+     */
+    @Override
+    public SparkRayErrorKind kind() {
+        return SparkRayErrorKind.TRANSPORT;
+    }
 }

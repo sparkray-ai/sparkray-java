@@ -182,15 +182,20 @@ class JsonMappingTest {
     }
 
     @Test
-    @DisplayName("withQuote carries both the token and the confirmed amount")
-    void withQuote() {
-        TaskQuote quote = new TaskQuote("qt_1", "m", new BigDecimal("0.25"), new BigDecimal("0.30"),
-                "USD", "5", "per_second", Instant.parse("2036-01-01T00:00:00Z"));
-        CreateTaskRequest request = CreateTaskRequest.of("m", Map.of("prompt", "x")).withQuote(quote);
+    @DisplayName("withExpectedCost keeps the quoted amount exactly, and refuses zero or a negative amount")
+    void withExpectedCost() {
+        TaskQuote quote = new TaskQuote(Instant.parse("2026-12-12T10:00:00Z"), "m", "0.050000000", "0.050000000",
+                "USD", "image", "1", "estimate", null, null, null, null, null, null, null, null, null, null, null);
+        CreateTaskRequest request = CreateTaskRequest.of("m", Map.of("prompt", "x"))
+                .withExpectedCost(SpendGuard.check(quote));
 
-        assertEquals("qt_1", request.quoteId());
-        assertEquals(new BigDecimal("0.25"), request.expectedCost());
-        assertThrows(NullPointerException.class, () -> CreateTaskRequest.of("m", Map.of()).withQuote(null));
+        assertEquals("0.050000000", request.expectedCost().toPlainString());
+        assertThrows(IllegalArgumentException.class,
+                () -> CreateTaskRequest.of("m", Map.of()).withExpectedCost(BigDecimal.ZERO));
+        assertThrows(IllegalArgumentException.class,
+                () -> CreateTaskRequest.of("m", Map.of()).withExpectedCost(new BigDecimal("-1")));
+        assertThrows(NullPointerException.class,
+                () -> CreateTaskRequest.of("m", Map.of()).withExpectedCost((QuoteCheck) null));
     }
 
     @Test

@@ -37,20 +37,20 @@ class AccountAndHistoryTest {
                         "spend":"0.27"}]}""";
 
     private static final String PAGE_ONE = """
-            {"items":[
+            {"object":"list","data":[
               {"taskId":"task_1","model":"publisher/model-2.0/text-to-image","state":"succeeded","cost":"0.09",
                "settled":true,"createdAt":"2026-09-19T08:30:00Z","deadlineAt":"2026-09-19T09:00:00Z",
                "completedAt":"2026-09-19T08:31:12Z"},
               {"taskId":"task_2","model":"publisher/model-2.0/text-to-image","state":"running","cost":"0.09",
                "settled":false,"createdAt":"2026-09-19T08:32:00Z","deadlineAt":"2026-09-19T09:02:00Z"}],
-             "hasMore":true,"nextCursor":"cur_page_two"}""";
+             "has_more":true,"next_cursor":"cur_page_two"}""";
 
     private static final String PAGE_TWO = """
-            {"items":[
+            {"object":"list","data":[
               {"taskId":"task_3","model":"publisher/model-2.0/text-to-image","state":"failed","cost":"0",
                "settled":true,"createdAt":"2026-09-19T08:35:00Z","deadlineAt":"2026-09-19T09:05:00Z",
                "completedAt":"2026-09-19T08:35:40Z"}],
-             "hasMore":false}""";
+             "has_more":false,"next_cursor":""}""";
 
     @Test
     @DisplayName("the balance reads balance, available, held and currency as exact decimals")
@@ -108,10 +108,10 @@ class AccountAndHistoryTest {
     @Test
     @DisplayName("task history maps metadata only, and an in-flight row has no completion time")
     void listTasks() throws Exception {
-        try (StubServer server = new StubServer().onData("/api/v1/jobs", PAGE_ONE)) {
+        try (StubServer server = new StubServer().on("/v1/tasks", (request, exchange) -> StubServer.respond(exchange, 200, PAGE_ONE))) {
             TaskPage page = server.client().listTasks();
 
-            assertEquals("/api/v1/jobs", server.first("/jobs").path(), "an unset filter adds no query string");
+            assertEquals("/v1/tasks", server.first("/v1/tasks").path(), "an unset filter adds no query string");
             assertEquals(List.of("task_1", "task_2"), page.taskIds());
             assertTrue(page.hasMore());
             assertEquals("cur_page_two", page.nextCursor());
@@ -133,16 +133,16 @@ class AccountAndHistoryTest {
     @Test
     @DisplayName("every filter is URL-encoded onto the query string, and UNKNOWN is refused locally")
     void taskFilterEncoding() throws Exception {
-        try (StubServer server = new StubServer().onData("/api/v1/jobs", PAGE_TWO)) {
+        try (StubServer server = new StubServer().on("/v1/tasks", (request, exchange) -> StubServer.respond(exchange, 200, PAGE_TWO))) {
             server.client().listTasks(TaskFilter.all()
                     .withRange(LocalDate.of(2026, 9, 13), LocalDate.of(2026, 9, 20))
                     .withState(TaskState.SUCCEEDED)
                     .withModel("publisher/model-2.0/text-to-image")
                     .withLimit(50));
 
-            assertEquals("/api/v1/jobs?from=2026-09-13&to=2026-09-20&state=succeeded"
+            assertEquals("/v1/tasks?from=2026-09-13&to=2026-09-20&state=succeeded"
                             + "&model=publisher%2Fmodel-2.0%2Ftext-to-image&limit=50",
-                    server.first("/jobs").path());
+                    server.first("/v1/tasks").path());
 
             // UNKNOWN has an empty wire value. Letting it through would send state=, the server
             // would reject it as an empty parameter, and the resulting 400 would bear no visible
@@ -157,15 +157,15 @@ class AccountAndHistoryTest {
     @Test
     @DisplayName("the page size ceiling is the service's to enforce, not a constant frozen into this client")
     void pageSizeUpperBoundIsNotCopiedLocally() throws Exception {
-        try (StubServer server = new StubServer().onData("/api/v1/jobs", PAGE_TWO)) {
+        try (StubServer server = new StubServer().on("/v1/tasks", (request, exchange) -> StubServer.respond(exchange, 200, PAGE_TWO))) {
             // The contract's upper bound today is 100, and it is deliberately not enforced
             // locally: copying a limit into the client buries a constant that will expire - the day
             // the server relaxes to 200, this would still reject 150 on its behalf, and silently.
             // The cost of not checking is one round trip and an ordinary 400, far cheaper than a
-            // stale local ceiling. Same stance as not checking the X-SparkRay-Retention limit.
+            // stale local ceiling.
             server.client().listTasks(TaskFilter.all().withLimit(500));
 
-            assertEquals("/api/v1/jobs?limit=500", server.first("/jobs").path(),
+            assertEquals("/v1/tasks?limit=500", server.first("/v1/tasks").path(),
                     "an out-of-range page size must reach the service, which owns that number");
         }
     }
@@ -174,9 +174,8 @@ class AccountAndHistoryTest {
     @DisplayName("paging moves the cursor and nothing else")
     void pagination() throws Exception {
         AtomicInteger calls = new AtomicInteger();
-        try (StubServer server = new StubServer().on("/api/v1/jobs", (request, exchange) ->
-                StubServer.respond(exchange, 200,
-                        StubServer.envelope(calls.incrementAndGet() == 1 ? PAGE_ONE : PAGE_TWO)))) {
+        try (StubServer server = new StubServer().on("/v1/tasks", (request, exchange) ->
+                StubServer.respond(exchange, 200, calls.incrementAndGet() == 1 ? PAGE_ONE : PAGE_TWO))) {
             SparkRayClient client = server.client();
             TaskFilter filter = TaskFilter.all()
                     .withRange(LocalDate.of(2026, 9, 13), LocalDate.of(2026, 9, 20))
@@ -196,24 +195,25 @@ class AccountAndHistoryTest {
             // recomputes its default window for every page (to being tomorrow in UTC) - so a walk
             // that crosses midnight asks two different questions and staples the two answers
             // together. Nothing reports that.
-            assertEquals("/api/v1/jobs?from=2026-09-13&to=2026-09-20&limit=2", server.first("/jobs").path());
-            assertEquals("/api/v1/jobs?from=2026-09-13&to=2026-09-20&limit=2&cursor=cur_page_two",
-                    server.last("/jobs").path());
+            assertEquals("/v1/tasks?from=2026-09-13&to=2026-09-20&limit=2", server.first("/v1/tasks").path());
+            assertEquals("/v1/tasks?from=2026-09-13&to=2026-09-20&limit=2&cursor=cur_page_two",
+                    server.last("/v1/tasks").path());
         }
     }
 
     @Test
     @DisplayName("a business code inside an HTTP 200 envelope is a failure, not a reading")
     void businessCodeIsNotSuccess() throws Exception {
-        // All three endpoints can answer with an HTTP 200 envelope whose business code means
+        // Job-surface endpoints can answer with an HTTP 200 envelope whose business code means
         // rejection, and with a perfectly plausible-looking number sitting in data. Read as a
         // success, the caller receives a balance from nowhere, a usage report from nowhere, rather
         // than an error - the error disappears without a sound.
         String[][] endpoints = {
-            {"/api/v1/chat/credit", "{\"available\":\"999.00\",\"held\":\"0\",\"total\":\"999.00\"}"},
+            {"/api/v1/chat/credit", "{\"balance\":\"999.00\",\"available\":\"999.00\",\"held\":\"0\","
+                    + "\"currency\":\"USD\"}"},
             {"/api/v1/usage", "{\"from\":\"2026-09-13\",\"to\":\"2026-09-20\",\"currency\":\"USD\","
                     + "\"totalCalls\":0,\"totalSpend\":\"0\",\"days\":[],\"models\":[]}"},
-            {"/api/v1/jobs", "{\"items\":[],\"hasMore\":false}"},
+            {"/api/v1/jobs/retry", "{\"taskId\":\"sr_2\",\"state\":\"queued\",\"estimatedCost\":\"1\"}"},
         };
 
         for (String[] endpoint : endpoints) {
@@ -228,7 +228,7 @@ class AccountAndHistoryTest {
                     switch (endpoint[0]) {
                         case "/api/v1/chat/credit" -> client.getBalance();
                         case "/api/v1/usage" -> client.getUsage();
-                        default -> client.listTasks();
+                        default -> client.retryTask("sr_1", null);
                     }
                 });
 

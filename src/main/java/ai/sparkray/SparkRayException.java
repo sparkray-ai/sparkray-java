@@ -12,7 +12,8 @@ package ai.sparkray;
  */
 public abstract sealed class SparkRayException extends RuntimeException
         permits SparkRayApiException, SparkRayProtocolException, SparkRayTransportException,
-                SparkRayWaitTimeoutException, SparkRayUploadException, SparkRayWebhookException {
+                SparkRayWaitTimeoutException, SparkRayUploadException, SparkRayWebhookException,
+                SparkRaySpendGuardException, SparkRayTaskFailedException {
 
     private static final long serialVersionUID = 1L;
 
@@ -23,4 +24,11 @@ public abstract sealed class SparkRayException extends RuntimeException
     SparkRayException(String message, Throwable cause) {
         super(message, cause);
     }
+
+    /**
+     * What kind of failure this is, the same value whichever response dialect reported it.
+     *
+     * @return the failure kind
+     */
+    public abstract SparkRayErrorKind kind();
 }

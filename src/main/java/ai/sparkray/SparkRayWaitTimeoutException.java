@@ -59,4 +59,14 @@ public final class SparkRayWaitTimeoutException extends SparkRayException {
     public Optional<TaskRecord> lastObserved() {
         return Optional.ofNullable(lastObserved);
     }
+
+    /**
+     * Always {@link SparkRayErrorKind#WAIT_TIMEOUT}.
+     *
+     * @return Always {@link SparkRayErrorKind#WAIT_TIMEOUT}
+     */
+    @Override
+    public SparkRayErrorKind kind() {
+        return SparkRayErrorKind.WAIT_TIMEOUT;
+    }
 }

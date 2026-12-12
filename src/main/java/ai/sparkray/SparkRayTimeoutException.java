@@ -28,4 +28,14 @@ public final class SparkRayTimeoutException extends SparkRayTransportException {
     public Duration timeout() {
         return timeout;
     }
+
+    /**
+     * Always {@link SparkRayErrorKind#TIMEOUT}.
+     *
+     * @return Always {@link SparkRayErrorKind#TIMEOUT}
+     */
+    @Override
+    public SparkRayErrorKind kind() {
+        return SparkRayErrorKind.TIMEOUT;
+    }
 }

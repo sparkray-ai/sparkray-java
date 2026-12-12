@@ -1,37 +1,59 @@
 package ai.sparkray;
 
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
-import java.math.BigDecimal;
 import java.time.Instant;
+import java.util.List;
+import java.util.Optional;
 
 /**
- * A signed price for one exact request, valid for five minutes.
+ * The estimated price of one exact request, from {@link SparkRayClient#quote(CreateTaskRequest)}.
  *
- * <p>Quoting reserves nothing and creates nothing. Carrying the quote into
- * {@link SparkRayClient#createTask(CreateTaskRequest, String)} makes a price that moved in the meantime a rejection with
- * business code 40901, raised before any funds are held, rather than a silent charge at the new
- * price.
+ * <p>A quote is an estimate, not a locked price: it reserves nothing and creates nothing. Pass it
+ * to {@link SpendGuard#check(TaskQuote, java.math.BigDecimal)} before a paid create, and send the
+ * checked amount as {@code expectedCost} so that a price that rose in the meantime is refused
+ * (409, {@link SparkRayErrorKind#PRICE_CHANGED}) instead of reserved.
  *
- * @param quoteId       opaque signed token; pass it through unchanged and do not log it
- * @param model         the endpoint the quote resolved to
- * @param estimatedCost what this request is expected to cost
- * @param maxCharge     the ceiling; the final charge never exceeds it
- * @param currency      always {@code USD}
- * @param quantity      estimated billable quantity, expressed in {@code unit}
- * @param unit          what {@code quantity} counts
- * @param expiresAt     when the quote stops being accepted
+ * <p>Amounts are kept exactly as the service sent them (decimal USD strings), so the amount sent
+ * back as {@code expectedCost} is byte-for-byte the quoted one. Read them as numbers with
+ * {@link SpendGuard#parseUsd(String)}.
+ *
+ * @param serverTime        when the service computed the quote
+ * @param model             the public model ID
+ * @param amountUsd         the amount that would be reserved for this exact input
+ * @param amount            the same value as {@code amountUsd} (older name)
+ * @param currency          always {@code USD}
+ * @param unit              the billing unit
+ * @param quantity          the billable quantity, in {@code unit}
+ * @param priceType         always {@code estimate}
+ * @param billingMode       how the model is billed, when the service says
+ * @param variant           the price tier that applies to this input, when there is one
+ * @param unitPrice         the price per unit in USD, when the service says
+ * @param unitAmount        the unit amount, when the service says
+ * @param expectedAmountUsd the expected amount; present for some models only
+ * @param maxAmountUsd      the worst-case amount; present for some models only
+ * @param regularAmountUsd  the regular amount while a time-limited price applies
+ * @param offerLabel        the label of a time-limited price, while one applies
+ * @param offerPercent      the discount of a time-limited price, while one applies
+ * @param offerEndsAt       when a time-limited price ends, while one applies
+ * @param billingRoutes     the billing routes, when the service lists them
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
-public record TaskQuote(String quoteId, String model, BigDecimal estimatedCost, BigDecimal maxCharge,
-                        String currency, String quantity, String unit, Instant expiresAt) {
+public record TaskQuote(Instant serverTime, String model, String amountUsd, String amount, String currency,
+                        String unit, String quantity, String priceType, String billingMode, String variant,
+                        String unitPrice, String unitAmount, String expectedAmountUsd, String maxAmountUsd,
+                        String regularAmountUsd, String offerLabel, String offerPercent, Instant offerEndsAt,
+                        List<String> billingRoutes) {
+
+    public TaskQuote {
+        billingRoutes = Internal.emptyIfNull(billingRoutes);
+    }
 
     /**
-     * Whether this quote can still be submitted.
+     * The worst-case amount, when the quote carries one.
      *
-     * @param now the reference instant, normally from the same clock as the rest of the caller
-     * @return true when the quote is no longer accepted
+     * @return {@code maxAmountUsd}, or empty when absent or empty
      */
-    public boolean expired(Instant now) {
-        return expiresAt != null && !now.isBefore(expiresAt);
+    public Optional<String> maxAmount() {
+        return maxAmountUsd == null || maxAmountUsd.isEmpty() ? Optional.empty() : Optional.of(maxAmountUsd);
     }
 }

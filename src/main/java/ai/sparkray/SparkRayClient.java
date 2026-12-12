@@ -4,9 +4,10 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.Module;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.net.URI;
-import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -26,13 +27,14 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 
 /**
  * Java client for the SparkRay generation platform.
  *
  * <p>SparkRay is predominantly image, video and audio generation. Its text models are served
- * through the OpenAI, Anthropic and Gemini compatible layers, where the official vendor SDKs work by
- * changing only the base URL, so this client does not duplicate them. What it does cover is the part
+ * through the OpenAI- and Anthropic-compatible endpoints under {@code /v1}, where existing SDKs for
+ * those protocols work by changing only the base URL, so this client does not duplicate them. What it does cover is the part
  * that has no standard client: the asynchronous media task, from catalogue lookup and price quote
  * through submission, polling, retry and content destruction, plus direct media upload, download
  * URLs and callback signature verification. Upload is also how a local image, video or audio file
@@ -54,9 +56,10 @@ import java.util.Set;
  * CreateTaskRequest request = CreateTaskRequest.of(
  *         "publisher/model/text-to-image", Map.of("prompt", "a paper-cut city at dusk"));
  *
- * TaskQuote quote = client.quote(request);                       // no funds are reserved
- * AcceptedTask accepted = client.createTask(                     // funds are held here
- *         request.withQuote(quote), UUID.randomUUID().toString());
+ * TaskQuote quote = client.quote(request);                       // free; reserves nothing
+ * QuoteCheck check = SpendGuard.check(quote, new BigDecimal("0.50"));   // fails closed
+ * AcceptedTask accepted = client.createTask(                     // paid: funds are held here
+ *         request.withExpectedCost(check), null);
  * TaskRecord task = client.waitForTerminal(accepted.taskId());
  *
  * task.outputText().ifPresent(...);                              // some endpoints answer in text
@@ -66,14 +69,15 @@ import java.util.Set;
  * <h2>Costs</h2>
  * Methods that move money say so in their own documentation. In short: {@link #quote} and every
  * read are free, {@link #createTask(CreateTaskRequest, String) createTask}, {@link #retryTask} and
- * {@link #run(CreateTaskRequest, String) run} place a hold and lead to
+ * {@link #run(CreateTaskRequest, BigDecimal) run} place a hold and lead to
  * a charge, and {@link #purgeTask} destroys content without touching the ledger.
  *
  * <h2>Errors</h2>
  * Every failure is a {@link SparkRayException}, which is sealed, so a caller can switch over the
- * whole taxonomy. {@link SparkRayException} carries the HTTP status, the platform's business code,
- * the {@code request_id} to quote to support, and {@code Retry-After} when the service sent one.
- * Branch on codes; error text is prose in whichever language the account or request selected.
+ * whole taxonomy, and {@link SparkRayException#kind()} names the failure the same way whichever of
+ * the two response dialects reported it. {@link SparkRayApiException} carries the HTTP status, the
+ * job surface's business code, the unified surface's {@code error.type} / {@code error.code}, the
+ * request ID to quote to support, and {@code Retry-After} when the service sent one.
  *
  * <h2>Thread safety</h2>
  * Instances are immutable and safe to share. Build one per process and reuse it; each instance owns
@@ -102,14 +106,24 @@ public final class SparkRayClient {
      */
     public static final Duration DEFAULT_UPLOAD_TIMEOUT = Duration.ofMinutes(10);
 
-    /** Default bound for {@link #waitForTerminal(String)}. A local bound, not a service level. */
-    public static final Duration DEFAULT_WAIT_TIMEOUT = Duration.ofMinutes(10);
+    /**
+     * Fallback bound for {@link #waitForTerminal(String)} when no wait timeout was configured and
+     * the task's {@code deadlineAt} is not known yet: the service's 20-minute task deadline plus a
+     * 60-second grace. Once a record is read, its {@code deadlineAt} plus the grace is used instead.
+     */
+    public static final Duration DEFAULT_WAIT_TIMEOUT = Duration.ofMinutes(21);
+
+    /** Added to a task's {@code deadlineAt} to bound a wait that has no explicit timeout. */
+    private static final Duration WAIT_GRACE = Duration.ofSeconds(60);
+
+    /** A {@code Retry-After} longer than this is surfaced as the error instead of slept through. */
+    private static final Duration MAX_RETRY_AFTER = Duration.ofSeconds(60);
 
     /** Default first polling interval. */
     public static final Duration DEFAULT_INITIAL_POLL_INTERVAL = Duration.ofSeconds(2);
 
     /** Default ceiling for the polling interval as it backs off. */
-    public static final Duration DEFAULT_MAX_POLL_INTERVAL = Duration.ofSeconds(15);
+    public static final Duration DEFAULT_MAX_POLL_INTERVAL = Duration.ofSeconds(5);
 
     /**
      * The smallest remaining budget that still justifies one more poll.
@@ -127,7 +141,7 @@ public final class SparkRayClient {
     public static final Duration DEFAULT_MAX_RETRY_DELAY = Duration.ofSeconds(8);
 
     /** Default automatic retries per call. */
-    public static final int DEFAULT_MAX_RETRIES = 3;
+    public static final int DEFAULT_MAX_RETRIES = 2;
 
     /**
      * The largest API response body this client will buffer, 8 MiB.
@@ -223,9 +237,13 @@ public final class SparkRayClient {
 
     private final String apiKey;
     private final String baseUrl;
+    // The unified task endpoints live under /v1 on the same host, beside the job surface's
+    // /api/v1. They resolve against the base URL with its trailing /api/v1 removed.
+    private final String rootUrl;
     private final Duration requestTimeout;
     private final Duration uploadTimeout;
     private final Duration waitTimeout;
+    private final boolean waitTimeoutConfigured;
     private final Duration initialPollInterval;
     private final Duration maxPollInterval;
     private final Duration retryBaseDelay;
@@ -240,9 +258,12 @@ public final class SparkRayClient {
     private SparkRayClient(Builder builder) {
         this.apiKey = builder.apiKey;
         this.baseUrl = builder.baseUrl;
+        this.rootUrl = baseUrl.endsWith("/api/v1") ? baseUrl.substring(0, baseUrl.length() - "/api/v1".length())
+                : baseUrl;
         this.requestTimeout = builder.requestTimeout;
         this.uploadTimeout = builder.uploadTimeout;
         this.waitTimeout = builder.waitTimeout;
+        this.waitTimeoutConfigured = builder.waitTimeoutConfigured;
         this.initialPollInterval = builder.initialPollInterval;
         this.maxPollInterval = builder.maxPollInterval;
         this.retryBaseDelay = builder.retryBaseDelay;
@@ -289,6 +310,7 @@ public final class SparkRayClient {
         private Duration requestTimeout = DEFAULT_REQUEST_TIMEOUT;
         private Duration uploadTimeout = DEFAULT_UPLOAD_TIMEOUT;
         private Duration waitTimeout = DEFAULT_WAIT_TIMEOUT;
+        private boolean waitTimeoutConfigured;
         private Duration initialPollInterval = DEFAULT_INITIAL_POLL_INTERVAL;
         private Duration maxPollInterval = DEFAULT_MAX_POLL_INTERVAL;
         private Duration retryBaseDelay = DEFAULT_RETRY_BASE_DELAY;
@@ -411,12 +433,15 @@ public final class SparkRayClient {
         /**
          * Sets the default polling budget for {@link SparkRayClient#waitForTerminal(String)}.
          *
+         * <p>Unset, a wait lasts until the task's {@code deadlineAt} plus 60 seconds.
+         *
          * @param waitTimeout a positive duration
          * @return this builder
          * @throws IllegalArgumentException when the duration is not positive
          */
         public Builder waitTimeout(Duration waitTimeout) {
             this.waitTimeout = Internal.requirePositive(waitTimeout, "waitTimeout");
+            this.waitTimeoutConfigured = true;
             return this;
         }
 
@@ -743,13 +768,13 @@ public final class SparkRayClient {
     // ── Task lifecycle ──────────────────────────────────────────────────
 
     /**
-     * Lists this API key's most recent tasks.
+     * Lists this API key's most recent tasks ({@code GET /v1/tasks}), newest first.
      *
-     * <p>Free. Metadata only, and see {@link #listTasks(TaskFilter)} for what that excludes.
+     * <p>Free. See {@link #listTasks(TaskFilter)}.
      *
-     * @return the first page of task history for the service's default window
+     * @return the first page
      * @throws SparkRayException       when the service rejects the request
-     * @throws SparkRayProtocolException  when the response is not the documented envelope
+     * @throws SparkRayProtocolException  when the response is not the documented list
      * @throws SparkRayTransportException when no usable response is obtained
      */
     public TaskPage listTasks() {
@@ -757,163 +782,135 @@ public final class SparkRayClient {
     }
 
     /**
-     * Lists the tasks matching a filter, newest first.
+     * Lists the tasks matching a filter ({@code GET /v1/tasks}), newest first.
      *
-     * <p>Free. The rows carry metadata only: no input, no output, no signed media URL and no
-     * processing detail. Read a selected task back with {@link #getTask(String)} for any of that.
-     *
-     * <p><b>The scope is this API key alone.</b> Tasks created by sibling keys on the same account,
-     * and generations started in the web console, which use no API key at all, are not here. Their
-     * absence is the documented behaviour rather than a gap to work around.
-     *
-     * <p>Pages read live state, not a snapshot, and {@link TaskPage} documents how to walk them —
-     * including why the date range has to be pinned before a walk that can cross midnight UTC.
+     * <p>Free; needs the {@code read_tasks} permission. <b>The scope is this API key alone:</b>
+     * tasks created by other keys are not listed. Page by repeating the filter with
+     * {@link TaskFilter#withCursor(String)} set to {@link TaskPage#nextCursor()}, or let
+     * {@link #listAllTasks(TaskFilter)} do it.
      *
      * @param filter the filter to apply; use {@link TaskFilter#all()} for none
      * @return the matching page
      * @throws NullPointerException    when {@code filter} is null
-     * @throws SparkRayException       when the service rejects the request, including 503 when the
-     *                                 query exceeds its five-second server budget — retry that one
-     *                                 with a narrower range rather than unchanged
-     * @throws SparkRayProtocolException  when the response is not the documented envelope
+     * @throws SparkRayException       when the service rejects the request, for example 400 for an
+     *                                 invalid filter or cursor
+     * @throws SparkRayProtocolException  when the response is not the documented list
      * @throws SparkRayTransportException when no usable response is obtained
      */
     public TaskPage listTasks(TaskFilter filter) {
         Objects.requireNonNull(filter, "filter");
-        return call("GET", "/jobs" + filter.toQuery(), null, Map.of(), true, requestTimeout, TaskPage.class);
+        JsonNode list = exchange("GET", "/v1/tasks" + filter.toQuery(), null, Map.of(), true, requestTimeout,
+                true, false);
+        JsonNode data = list.get("data");
+        if (data == null || !data.isArray()) {
+            throw new SparkRayProtocolException("the task list carried no data array", 200, null);
+        }
+        ObjectNode shaped = mapper.createObjectNode();
+        shaped.set("items", data);
+        shaped.put("hasMore", list.path("has_more").asBoolean(false));
+        String cursor = list.path("next_cursor").asText("");
+        if (!cursor.isEmpty()) {
+            shaped.put("nextCursor", cursor);
+        }
+        return toType(shaped, TaskPage.class);
     }
 
     /**
-     * Prices one exact request without creating anything.
+     * Walks every task matching a filter, page by page, newest first.
      *
-     * <p>Free, and safe to resend: it runs the same validation and admission checks as submission
-     * but reserves no funds and creates no task. The returned quote is signed, bound to this
-     * account, key and request, and valid for five minutes.
+     * <p>Free. Pages are fetched lazily as the iteration advances; a cursor that repeats ends the
+     * walk with a {@link SparkRayProtocolException} instead of looping.
+     *
+     * @param filter the filter to apply; its cursor, if any, is where the walk starts
+     * @return the matching tasks
+     * @throws NullPointerException when {@code filter} is null
+     */
+    public Iterable<TaskSummary> listAllTasks(TaskFilter filter) {
+        Objects.requireNonNull(filter, "filter");
+        return new CursorWalk<>(filter.cursor(), cursor -> {
+            TaskPage page = listTasks(filter.withCursor(cursor));
+            return new CursorWalk.Page<>(page.items(), page.hasMore() ? page.nextCursor() : null);
+        }, "task list");
+    }
+
+    /**
+     * Prices one exact request without creating anything ({@code POST /api/v1/jobs/quote}).
+     *
+     * <p>Free and read-only: it reserves nothing and creates nothing. A quote is an estimate, not a
+     * locked price. Only {@code model} and {@code input} are sent. Check the result with
+     * {@link SpendGuard#check(TaskQuote, BigDecimal)} before a paid create.
      *
      * @param request the submission to price
      * @return the quote
      * @throws NullPointerException    when {@code request} is null
-     * @throws SparkRayException       when validation or admission fails, for example business code
-     *                                 40201 for an insufficient balance
+     * @throws SparkRayApiException    when the service refuses: 400 for the request's own
+     *                                 parameters, 403 for a model this key may not use, 503
+     *                                 ({@link SparkRayErrorKind#PRICING_UNAVAILABLE}) when pricing is
+     *                                 temporarily unavailable
      * @throws SparkRayProtocolException  when the response is not the documented envelope
      * @throws SparkRayTransportException when no usable response is obtained
      */
     public TaskQuote quote(CreateTaskRequest request) {
         Objects.requireNonNull(request, "request");
-        // Send only the three fields that are actually priced. Passing the previous quoteId and
-        // expectedCost back would be asking for a quote while still carrying an old price — and a
-        // quote exists precisely to discover that the price moved. The mistake is a natural one to
-        // make: take a quote, bind it with withQuote(...), have createTask fail (40901 or
-        // otherwise), then re-quote from the same request variable. By then that variable is
-        // already carrying the previous quote.
-        //
-        // The server most likely ignores these two fields today, but "most likely" is not a
-        // property worth depending on, and obtaining a current price is the entire point of this
-        // call. The TypeScript and Go clients do the same, and the Go one records the same
-        // reasoning.
-        CreateTaskRequest priced =
-                new CreateTaskRequest(request.model(), request.input(), request.callBackUrl(), null, null);
-        return call("POST", "/jobs/quote", priced, Map.of(), true, requestTimeout, TaskQuote.class);
+        // Only what is priced. A webhook or a previous expectedCost has no bearing on the price,
+        // and a quote exists precisely to discover the current one.
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("model", request.model());
+        body.put("input", request.input());
+        return toType(exchange("POST", "/jobs/quote", body, Map.of(), true, requestTimeout, false, true),
+                TaskQuote.class);
     }
 
     /**
-     * Creates an asynchronous generation task.
+     * Creates an asynchronous task ({@code POST /v1/tasks}).
      *
-     * <p><b>This reserves funds.</b> Acceptance holds {@link AcceptedTask#estimatedCost()} and that
-     * amount is the ceiling for the eventual charge; unused funds are released when the task
-     * settles. Acceptance is not completion: poll with {@link #waitForTerminal(String)} or receive
-     * the terminal record on a callback.
+     * <p><b>This reserves funds.</b> Acceptance holds {@link AcceptedTask#estimatedCost()}; the
+     * final charge is known once the task settles. Acceptance is not completion: wait with
+     * {@link #waitForTerminal(String)}. Prefer {@link #run(CreateTaskRequest, BigDecimal)}, or
+     * quote first and send {@link CreateTaskRequest#withExpectedCost(QuoteCheck)}, so that a price
+     * that rose is refused rather than reserved.
      *
-     * <p>Persist {@link AcceptedTask#taskId()} before doing anything else with it. Everything after
-     * this point, including this client's own retries, depends on being able to name the task
-     * again.
+     * <p>Every create carries an {@code Idempotency-Key}. When {@code idempotencyKey} is null a
+     * random UUID is generated for this call, and this client's own retries of the call (network
+     * errors, timeouts, 429, 5xx) reuse it, so a retry never creates a second task. Keep your own
+     * key when you may resend after an uncertain outcome, for example across a restart: the same key
+     * with the same request returns the original task, while the same key with a changed request is
+     * refused with 409.
      *
      * @param request        the submission
-     * @param idempotencyKey a stable key for this one logical submission, at most 128 characters,
-     *                       retained for 24 hours and bound to both this API key and the normalized
-     *                       request. Replaying it returns the original task instead of creating a
-     *                       second one. Pass {@code null} only when a duplicate generation would be
-     *                       acceptable: <b>without a key this call is never retried automatically</b>,
-     *                       because a request that times out after the service accepted it would
-     *                       otherwise become a second generation and a second charge
+     * @param idempotencyKey a stable key for this one logical submission, at most 255 characters;
+     *                       {@code null} generates one
      * @return the accepted task
      * @throws NullPointerException     when {@code request} is null
-     * @throws IllegalArgumentException when the key contains a line break or exceeds 128 characters
-     * @throws SparkRayException        when admission fails: 402 for funds, 403 for authorization,
-     *                                  409 for a key already bound to a different request or to a
-     *                                  sibling key, 40901 for a quote that expired or no longer
-     *                                  matches
-     * @throws SparkRayProtocolException   when the response is not the documented envelope
-     * @throws SparkRayTransportException  when no usable response is obtained. With an idempotency key
-     *                                  the submission can be repeated safely; without one, treat the
-     *                                  outcome as unknown and reconcile before resubmitting
+     * @throws IllegalArgumentException when the key is blank, contains a line break or exceeds 255
+     *                                  characters
+     * @throws SparkRayApiException     when the service refuses; see {@link SparkRayException#kind()}
+     *                                  ({@link SparkRayErrorKind#PRICE_CHANGED} for a price above
+     *                                  {@code expectedCost}, {@link SparkRayErrorKind#INSUFFICIENT_BALANCE},
+     *                                  {@link SparkRayErrorKind#CONCURRENCY_LIMIT} …)
+     * @throws SparkRayProtocolException   when the response is not the documented object
+     * @throws SparkRayTransportException  when no usable response is obtained after the retries; resend
+     *                                  with the same key, or look the task up, never with a new key
      */
     public AcceptedTask createTask(CreateTaskRequest request, String idempotencyKey) {
-        return createTask(request, idempotencyKey, null);
-    }
-
-    /**
-     * Creates an asynchronous generation task, keeping its content for a shorter time than the
-     * account otherwise would.
-     *
-     * <p><b>This reserves funds</b>, exactly as {@link #createTask(CreateTaskRequest, String)}
-     * does; everything that method documents applies here too.
-     *
-     * <p>Retention <b>only ever shortens</b>. The effective value is the smallest of this
-     * argument, the account setting and the platform maximum, so a request cannot buy back a
-     * longer window than the account allows. {@link Duration#ZERO} is meaningful and valid: the
-     * outputs go as soon as the task reaches a terminal state.
-     *
-     * <p>The platform's ceiling is deliberately <b>not</b> checked here. It is the service's
-     * number, and a copy of it in this client would be a constant that goes stale without anything
-     * saying so — it would start refusing a window the platform had already begun accepting. An
-     * oversized value is clamped by the service rather than rejected, and what was actually
-     * applied comes back in {@link TaskRecord#retention()}, which is where to read it rather than
-     * assuming the request got what it asked for.
-     *
-     * <p>{@link #retryTask} takes no retention of its own: a retry inherits its source task's
-     * effective value, so one task family never ends up with two different expiry times.
-     *
-     * @param request        the submission
-     * @param idempotencyKey see {@link #createTask(CreateTaskRequest, String)}; {@code null}
-     *                       disables automatic retries for this call, and the retention header
-     *                       does not change that — shortening retention does not make a resend
-     *                       safe
-     * @param retention      how long to keep this task's outputs and its stored request text;
-     *                       {@code null} leaves the account setting in charge
-     * @return the accepted task
-     * @throws NullPointerException     when {@code request} is null
-     * @throws IllegalArgumentException when the key is malformed, or the retention is negative or
-     *                                  not a whole number of seconds
-     * @throws SparkRayException        when admission fails
-     * @throws SparkRayProtocolException   when the response is not the documented envelope
-     * @throws SparkRayTransportException  when no usable response is obtained
-     */
-    public AcceptedTask createTask(CreateTaskRequest request, String idempotencyKey, Duration retention) {
         Objects.requireNonNull(request, "request");
-        Map<String, String> idempotency = idempotencyHeaders(idempotencyKey);
-        Map<String, String> headers = new LinkedHashMap<>(idempotency);
-        headers.putAll(retentionHeaders(retention));
-        // The idempotency key decides whether this call may be retried automatically. Without
-        // one, retrying an "accepted but the response was lost" timeout means a second generation
-        // and a second charge. Only the key settles that — a retention header does not make a
-        // retry safe — which is why this reads idempotency rather than the merged headers.
-        return call("POST", "/jobs/createTask", request, headers, !idempotency.isEmpty(), requestTimeout,
-                AcceptedTask.class);
+        return toType(exchange("POST", "/v1/tasks", request, idempotencyHeaders(idempotencyKey), true,
+                requestTimeout, true, false), AcceptedTask.class);
     }
 
     /**
-     * Fetches the current state of one task created by this API key.
+     * Fetches the current state of one task created by this API key ({@code GET /v1/tasks/{id}}).
      *
-     * <p>Free.
+     * <p>Free. {@link TaskRecord#cost()} is the reservation until {@link TaskRecord#settled()},
+     * then the final charge. {@link TaskRecord#reviewPending()} means the submission is being
+     * verified: keep polling, never resubmit.
      *
      * @param taskId the task identifier
      * @return the task record
      * @throws IllegalArgumentException when {@code taskId} is blank
-     * @throws SparkRayException        with status 404 when the task does not exist, belongs to
-     *                                  another account, or was created by a sibling key; the three
-     *                                  cases are deliberately indistinguishable
-     * @throws SparkRayProtocolException   when the response is not the documented envelope
+     * @throws SparkRayException        with status 404 when the task does not exist or was created by
+     *                                  another key; the cases are deliberately indistinguishable
+     * @throws SparkRayProtocolException   when the response is not the documented object
      * @throws SparkRayTransportException  when no usable response is obtained
      */
     public TaskRecord getTask(String taskId) {
@@ -921,163 +918,152 @@ public final class SparkRayClient {
     }
 
     /**
-     * Creates a new task from a failed or expired one.
+     * Creates a new paid task from a task's retained request ({@code POST /api/v1/jobs/retry}).
      *
-     * <p><b>This reserves funds</b>, exactly as {@link #createTask(CreateTaskRequest, String)} does.
-     * The source task is never
-     * modified, and the current schema, price, permissions, balance and availability are all
-     * evaluated again, so a retry can legitimately cost a different amount or be refused outright.
+     * <p><b>This reserves funds</b>, like {@link #createTask(CreateTaskRequest, String)}. The source
+     * task is never modified, and price, permissions and balance are evaluated again.
      *
-     * @param taskId         the terminal task to retry, which must have been created by this API key
-     * @param idempotencyKey optional key, scoped to this source task and the retry action; the same
-     *                       caveat as {@link #createTask(CreateTaskRequest, String)} applies, and
-     *                       {@code null} disables
-     *                       automatic retries
-     * @return the newly created task, carrying {@link AcceptedTask#sourceTask()}
+     * @param taskId         the task to retry, created by this API key
+     * @param idempotencyKey at most 255 characters; {@code null} generates one, reused for this
+     *                       call's own retries
+     * @return the new task, carrying {@link AcceptedTask#sourceTask()}
      * @throws IllegalArgumentException when {@code taskId} is blank or the key is malformed
-     * @throws SparkRayException        with status 404 for an unknown or cross-key task, 402 when
-     *                                  funds are short, or 409 on an idempotency conflict
+     * @throws SparkRayApiException     409 with reason {@code RETRY_UNAVAILABLE} or
+     *                                  {@code RETRY_IN_BATCH}, 404, 402 …
      * @throws SparkRayProtocolException   when the response is not the documented envelope
      * @throws SparkRayTransportException  when no usable response is obtained
      */
     public AcceptedTask retryTask(String taskId, String idempotencyKey) {
-        Map<String, Object> body = Map.of("taskId", Internal.requireText(taskId, "taskId"));
-        Map<String, String> headers = idempotencyHeaders(idempotencyKey);
-        return call("POST", "/jobs/retry", body, headers, !headers.isEmpty(), requestTimeout, AcceptedTask.class);
+        return retryTask(taskId, idempotencyKey, null);
     }
 
     /**
-     * Destroys a finished task's stored content: the generated media objects, the result payload
-     * and the stored request text including the prompt.
+     * Retries a task, refusing a reservation above {@code expectedCost}.
      *
-     * <p><b>Billing evidence is not touched.</b> The ledger, the charged amount, the model, the
-     * state, the timestamps and the request ID all remain, so the task stays auditable; that is
-     * what {@link PurgeResult#billingRetained()} reports, and it is the single thing callers
-     * misread about an endpoint named purge.
-     *
-     * <p>Only a finished task can be destroyed. A queued or running one is refused with 400: its
-     * outputs have not landed, and removing half of them is worse than removing none.
-     *
-     * <p>This endpoint reads no idempotency header. The {@code taskId} is itself the idempotency
-     * key and a repeat returns the original {@code purgedAt}, which is precisely why this call is
-     * safe for the client to resend after a timeout.
-     *
-     * @param taskId the terminal task whose content should be destroyed
-     * @return what was destroyed, and whether the media sweep has caught up
-     * @throws IllegalArgumentException when {@code taskId} is blank
-     * @throws SparkRayException        with status 400 for a task that has not finished, or 404 for
-     *                                  one not visible to this key
+     * @param taskId         the task to retry, created by this API key
+     * @param idempotencyKey at most 255 characters; {@code null} generates one
+     * @param expectedCost   a positive USD amount, or {@code null} for none; a higher reservation
+     *                       is refused with 409 ({@link SparkRayErrorKind#PRICE_CHANGED})
+     * @return the new task
+     * @throws IllegalArgumentException when {@code taskId} is blank, the key is malformed or
+     *                                  {@code expectedCost} is not positive
+     * @throws SparkRayApiException     when the service refuses
      * @throws SparkRayProtocolException   when the response is not the documented envelope
      * @throws SparkRayTransportException  when no usable response is obtained
      */
-    public PurgeResult purgeTask(String taskId) {
-        Map<String, Object> body = Map.of("taskId", Internal.requireText(taskId, "taskId"));
-        return call("POST", "/jobs/purge", body, Map.of(), true, requestTimeout, PurgeResult.class);
+    public AcceptedTask retryTask(String taskId, String idempotencyKey, BigDecimal expectedCost) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("taskId", Internal.requireText(taskId, "taskId"));
+        if (expectedCost != null) {
+            body.put("expectedCost", SpendGuard.requirePositive(expectedCost, "expectedCost").toPlainString());
+        }
+        return toType(exchange("POST", "/jobs/retry", body, idempotencyHeaders(idempotencyKey), true,
+                requestTimeout, false, false), AcceptedTask.class);
     }
 
     /**
-     * Polls until the task is terminal, bounded by this client's wait timeout.
+     * Permanently removes a settled task's inputs and outputs ({@code DELETE /v1/tasks/{id}/content}).
+     *
+     * <p>Billing records stay, which is what {@link PurgeResult#billingRetained()} reports. This is
+     * not a cancel; there is no cancel. Idempotent, so it is retried like a read. Needs the
+     * {@code purge_tasks} permission.
+     *
+     * @param taskId the settled task whose content should be removed
+     * @return what was removed
+     * @throws IllegalArgumentException when {@code taskId} is blank
+     * @throws SparkRayApiException     404 for an unknown task; 409 while the task is queued, running,
+     *                                  being verified or not settled; 503 when temporarily unavailable
+     * @throws SparkRayProtocolException   when the response is not the documented object
+     * @throws SparkRayTransportException  when no usable response is obtained
+     */
+    public PurgeResult purgeTask(String taskId) {
+        String path = taskPath(taskId) + "/content";
+        return toType(exchange("DELETE", path, null, Map.of(), true, requestTimeout, true, false), PurgeResult.class);
+    }
+
+    /**
+     * Polls until the task is terminal.
+     *
+     * <p>Bounded by the builder's wait timeout when one was set; otherwise by the task's
+     * {@code deadlineAt} plus 60 seconds.
      *
      * @param taskId the task to poll
-     * @return the terminal record
+     * @return the terminal record, whatever the outcome; check {@link TaskRecord#succeeded()}
      * @throws IllegalArgumentException  when {@code taskId} is blank
-     * @throws SparkRayWaitTimeoutException when the local budget elapses first
-     * @throws SparkRayException         when a poll is rejected, or the task reports a state this
-     *                                   release does not know
-     * @throws SparkRayTransportException   when no usable response is obtained
+     * @throws SparkRayWaitTimeoutException when the budget elapses first; it carries the task ID
+     * @throws SparkRayException         when a poll is rejected for a reason that is not transient,
+     *                                   or the task reports a state this release does not know
      */
     public TaskRecord waitForTerminal(String taskId) {
-        return waitForTerminal(taskId, waitTimeout);
+        return awaitTerminal(Internal.requireText(taskId, "taskId"), waitTimeoutConfigured ? waitTimeout : null,
+                clock.instant());
     }
 
     /**
      * Polls until the task is terminal, bounded locally.
      *
-     * <p>The interval starts at the configured initial value, grows by half each round up to the
-     * configured ceiling, and carries jitter so that a fleet of clients started by one event does
-     * not poll in lockstep.
-     *
-     * <p>A terminal state whose assets are still {@code pending} does not end the wait: the record
-     * says succeeded while the artifact has no URL yet, and returning there would hand the caller a
-     * success with nothing to read.
+     * <p>The interval starts at the configured initial value (2 seconds by default), grows by half
+     * each round up to the configured ceiling (5 seconds by default), and carries jitter. Transient
+     * poll failures (network, timeout, 429, 5xx) are retried inside the same budget. A task that is
+     * {@link TaskRecord#reviewPending() being verified} is not finished and is polled on. A
+     * succeeded record whose assets are still pending does not end the wait either.
      *
      * @param taskId  the task to poll
      * @param timeout the local budget
-     * @return the terminal record
+     * @return the terminal record, whatever the outcome
      * @throws IllegalArgumentException  when {@code taskId} is blank or {@code timeout} is not
      *                                   positive
-     * @throws SparkRayWaitTimeoutException when the budget elapses. The task is unaffected and still
-     *                                   running; the exception carries the ID and the last record
-     *                                   seen, so the work can be reconciled rather than repeated
-     * @throws SparkRayException         when a poll is rejected, or the task reports a state this
-     *                                   release does not know
-     * @throws SparkRayTransportException   when no usable response is obtained
+     * @throws SparkRayWaitTimeoutException when the budget elapses. The task keeps running and is
+     *                                   billed normally; resume polling with its ID, never resubmit
+     * @throws SparkRayException         when a poll is rejected for a reason that is not transient,
+     *                                   or the task reports a state this release does not know
      */
     public TaskRecord waitForTerminal(String taskId, Duration timeout) {
         String id = Internal.requireText(taskId, "taskId");
-        Internal.requirePositive(timeout, "timeout");
-        Instant deadline = clock.instant().plus(timeout);
+        return awaitTerminal(id, Internal.requirePositive(timeout, "timeout"), clock.instant());
+    }
+
+    // budget null: the task's deadlineAt plus WAIT_GRACE once a record is read, DEFAULT_WAIT_TIMEOUT
+    // from startedAt until then.
+    private TaskRecord awaitTerminal(String id, Duration budget, Instant startedAt) {
+        Instant deadline = startedAt.plus(budget == null ? DEFAULT_WAIT_TIMEOUT : budget);
+        boolean fromRecord = budget == null;
         long intervalMillis = initialPollInterval.toMillis();
         long ceilingMillis = maxPollInterval.toMillis();
         TaskRecord last = null;
 
         while (clock.instant().isBefore(deadline)) {
             Duration remaining = Duration.between(clock.instant(), deadline);
-            // When the remaining budget cannot fund a meaningful request, break out and throw the
-            // timeout below — the one that carries the taskId.
-            //
-            // Without this floor the final lap would issue a request with a near-zero timeout: for
-            // a Duration under one millisecond toMillis() truncates to 0, so that lap is all but
-            // guaranteed to time out — and what it throws is SparkRayTimeoutException, which carries
-            // no taskId. The caller loses the task id at the exact moment it matters most: the
-            // task is still running and still being billed, while all they hold is "the request
-            // timed out", with nothing tying this call to that task.
-            //
-            // The TypeScript client does not have this hole: its whole wait shares one abort
-            // signal, and the signal's reason carries the taskId. That half was verified by
-            // reading client.ts.
-            //
-            // This comment used to claim "Go does not have it either" — that half was wrong, and
-            // it was an inference written without running anything. An audit report then copied it
-            // forward as "confirmed", and it nearly became a fact nobody would re-check. Verified
-            // by actually running it on 2026-09-20: Go merely lacked the *cause* (its per-attempt
-            // deadline derives from waitCtx), but the outcome was identical — one polling timeout
-            // ended the entire wait, a 600-second budget was voided by 208 milliseconds, and the
-            // caller got no *WaitTimeoutError. Fixed the same day.
-            //
-            // Python had the identical hole and was fixed the same day. The floor is one second: a
-            // round trip shorter than that would not return anything useful anyway.
+            // Too little budget for a meaningful request: stop and throw the wait timeout, which
+            // carries the task ID, rather than a request timeout, which does not.
             if (remaining.compareTo(MIN_POLL_BUDGET) < 0) {
                 break;
             }
             TaskRecord polled;
             try {
                 polled = getTask(id, remaining.compareTo(requestTimeout) < 0 ? remaining : requestTimeout);
-            } catch (SparkRayTimeoutException timedOut) {
-                // One polling attempt timing out is not this wait failing — while budget
-                // remains, keep polling.
-                //
-                // The MIN_POLL_BUDGET floor above guards against "not enough budget left for a
-                // round trip". It does not guard against this case, where ten minutes of budget
-                // remain and this single attempt still stalls for the full requestTimeout
-                // (30 seconds). Letting it propagate would get two things wrong at once: it
-                // loses the taskId (the exception comes from callForData, which does not know
-                // which task it is polling for), and it promotes one piece of network turbulence
-                // into the end of the whole wait, while the task keeps running and keeps being
-                // billed.
-                //
-                // When the budget genuinely runs out, the loop condition routes the exit to the
-                // SparkRayWaitTimeoutException below, which does carry the taskId. Python had the
-                // identical hole and was fixed the same day.
+            } catch (SparkRayTransportException transientFailure) {
+                // One failed poll is not the end of the wait: the task keeps running, so keep polling
+                // while budget remains.
+                polled = null;
+            } catch (SparkRayApiException rejected) {
+                if (!rejected.transientFailure()) {
+                    throw rejected;
+                }
                 polled = null;
             }
             if (polled != null) {
                 last = polled;
+                if (fromRecord && last.deadlineAt() != null) {
+                    Instant byRecord = last.deadlineAt().plus(WAIT_GRACE);
+                    Instant floor = clock.instant().plus(WAIT_GRACE);
+                    deadline = byRecord.isAfter(floor) ? byRecord : floor;
+                    fromRecord = false;
+                }
                 TaskState state = last.state();
                 if (state == null || state == TaskState.UNKNOWN) {
-                    // The state set is closed. A value outside it means this client is older
-                    // than the server; polling on would only spin until the timeout, so surface
-                    // it immediately instead.
+                    // The state set is closed. A value outside it means this client is older than the
+                    // server; polling on would only spin until the timeout.
                     throw new SparkRayApiException(
                             "task " + id + " reported a state this client release does not recognise", 200, 200, "", null);
                 }
@@ -1089,74 +1075,80 @@ public final class SparkRayClient {
             Internal.sleep(Math.min(Internal.jitter(intervalMillis), Math.max(0L, remainingMillis)));
             intervalMillis = Math.min(Math.round(intervalMillis * 1.5d), ceilingMillis);
         }
-        throw new SparkRayWaitTimeoutException(id, timeout, last);
+        throw new SparkRayWaitTimeoutException(id, Duration.between(startedAt, deadline), last);
     }
 
     /**
-     * Submits a task and waits for it to finish.
+     * The guarded paid run: quote, check, create and wait.
      *
-     * <p><b>This reserves funds</b>, being {@link #createTask(CreateTaskRequest, String)} followed
-     * by {@link #waitForTerminal(String)}.
+     * <ol>
+     *   <li>Quotes the exact request (free). No usable price raises
+     *       {@link SparkRaySpendGuardException} ({@link SparkRayErrorKind#QUOTE_UNUSABLE}); a failed
+     *       quote raises its own error. Either way nothing is created.</li>
+     *   <li>A worst case above {@code maxCostUsd} raises {@link SparkRaySpendGuardException}
+     *       ({@link SparkRayErrorKind#BUDGET_EXCEEDED}); nothing is created.</li>
+     *   <li>Creates the task with {@code expectedCost} = the quoted amount. A price that rose in
+     *       between is refused by the service ({@link SparkRayErrorKind#PRICE_CHANGED}) and nothing
+     *       is resubmitted.</li>
+     *   <li>Waits, and returns the succeeded record. A task that ends {@code failed},
+     *       {@code expired} or {@code canceled} raises {@link SparkRayTaskFailedException}; running
+     *       out of time raises {@link SparkRayWaitTimeoutException} carrying the task ID.</li>
+     * </ol>
      *
-     * <p>The whole call is bounded by this client's wait timeout, submission included: what
-     * creating the task costs is taken off the polling budget rather than added to it. If the
-     * budget elapses the task is still running and still billable, and
-     * {@link SparkRayWaitTimeoutException#taskId()} is how it is found again.
-     *
-     * @param request        the submission
-     * @param idempotencyKey see {@link #createTask(CreateTaskRequest, String)}
-     * @return the terminal record
-     * @throws NullPointerException      when {@code request} is null
+     * @param request    the submission
+     * @param maxCostUsd the most this run may reserve, in USD; must be positive
+     * @return the succeeded record
+     * @throws NullPointerException        when {@code request} or {@code maxCostUsd} is null
+     * @throws IllegalArgumentException    when {@code maxCostUsd} is not positive
+     * @throws SparkRaySpendGuardException when the guard refuses the spend
+     * @throws SparkRayTaskFailedException when the task does not succeed
      * @throws SparkRayWaitTimeoutException when the task is accepted but does not finish in time
-     * @throws SparkRayException         when submission or a poll is rejected
-     * @throws SparkRayTransportException   when no usable response is obtained
+     * @throws SparkRayException           when the quote, the create or a poll is rejected
      */
-    public TaskRecord run(CreateTaskRequest request, String idempotencyKey) {
-        return run(request, idempotencyKey, null);
+    public TaskRecord run(CreateTaskRequest request, BigDecimal maxCostUsd) {
+        return run(request, maxCostUsd, null);
     }
 
     /**
-     * Submits a task with a shortened retention and waits for it to finish.
-     *
-     * <p><b>This reserves funds</b>, being {@link #createTask(CreateTaskRequest, String, Duration)}
-     * followed by {@link #waitForTerminal(String)}.
-     *
-     * <p>The whole call is bounded by this client's wait timeout, submission included: whatever
-     * creating the task costs is taken off the polling budget rather than added to it. Otherwise
-     * the real ceiling would be "submission plus the wait timeout", which is not a number the
-     * caller ever chose — and a slow or retried submission would quietly move it.
-     *
-     * <p>If the budget is gone by the time the task is accepted, the task still exists and is
-     * still billable, so the failure is a {@link SparkRayWaitTimeoutException} carrying its ID rather
-     * than a bare timeout that carries nothing.
+     * The guarded paid run under a caller-chosen {@code Idempotency-Key}; see
+     * {@link #run(CreateTaskRequest, BigDecimal)}.
      *
      * @param request        the submission
-     * @param idempotencyKey see {@link #createTask(CreateTaskRequest, String)}
-     * @param retention      see {@link #createTask(CreateTaskRequest, String, Duration)};
-     *                       {@code null} leaves the account setting in charge
-     * @return the terminal record
-     * @throws NullPointerException      when {@code request} is null
+     * @param maxCostUsd     the most this run may reserve, in USD; must be positive
+     * @param idempotencyKey at most 255 characters; {@code null} generates one
+     * @return the succeeded record
+     * @throws NullPointerException        when {@code request} or {@code maxCostUsd} is null
+     * @throws IllegalArgumentException    when {@code maxCostUsd} is not positive or the key is malformed
+     * @throws SparkRaySpendGuardException when the guard refuses the spend
+     * @throws SparkRayTaskFailedException when the task does not succeed
      * @throws SparkRayWaitTimeoutException when the task is accepted but does not finish in time
-     * @throws SparkRayException         when submission or a poll is rejected
-     * @throws SparkRayTransportException   when no usable response is obtained
+     * @throws SparkRayException           when the quote, the create or a poll is rejected
      */
-    public TaskRecord run(CreateTaskRequest request, String idempotencyKey, Duration retention) {
+    public TaskRecord run(CreateTaskRequest request, BigDecimal maxCostUsd, String idempotencyKey) {
+        Objects.requireNonNull(request, "request");
+        BigDecimal ceiling = SpendGuard.requirePositive(maxCostUsd, "maxCostUsd");
+        // Refuse a malformed key before the first request, not after the quote.
+        Map<String, String> idempotency = idempotencyHeaders(idempotencyKey);
         Instant startedAt = clock.instant();
-        AcceptedTask accepted = createTask(request, idempotencyKey, retention);
-        // Time spent creating the task comes out of the wait budget. Otherwise run's real
-        // ceiling is "however long submission took, plus waitTimeout", while the caller believes
-        // the ceiling is waitTimeout — and submission can be slow: it has its own requestTimeout
-        // and may retry several times under an idempotency key.
-        //
-        // If the budget is already exhausted once the task exists, what we throw must be the wait
-        // timeout that carries the taskId: the task has been created and the funds are already
-        // held, so handing back a timeout without an id would leave a live charge untraceable. The
-        // budget reported is the full waitTimeout, because that is the number the caller set.
-        Duration remaining = waitTimeout.minus(Duration.between(startedAt, clock.instant()));
-        if (remaining.compareTo(MIN_POLL_BUDGET) < 0) {
-            throw new SparkRayWaitTimeoutException(accepted.taskId(), waitTimeout, null);
+        // A failed quote (503 pricing unavailable, network, malformed) propagates: a guard that
+        // cannot be evaluated blocks the spend.
+        QuoteCheck check = SpendGuard.check(quote(request), ceiling);
+        AcceptedTask accepted = createTask(request.withExpectedCost(check), idempotency.get("Idempotency-Key"));
+        TaskRecord done;
+        if (waitTimeoutConfigured) {
+            // Time spent quoting and creating comes out of the caller's budget.
+            Duration remaining = waitTimeout.minus(Duration.between(startedAt, clock.instant()));
+            if (remaining.compareTo(MIN_POLL_BUDGET) < 0) {
+                throw new SparkRayWaitTimeoutException(accepted.taskId(), waitTimeout, null);
+            }
+            done = awaitTerminal(accepted.taskId(), remaining, clock.instant());
+        } else {
+            done = awaitTerminal(accepted.taskId(), null, clock.instant());
         }
-        return waitForTerminal(accepted.taskId(), remaining);
+        if (!done.succeeded()) {
+            throw new SparkRayTaskFailedException(done);
+        }
+        return done;
     }
 
     // ── Media ───────────────────────────────────────────────────────────
@@ -1393,16 +1385,21 @@ public final class SparkRayClient {
     // ── Request pipeline ────────────────────────────────────────────────
 
     private TaskRecord getTask(String taskId, Duration timeout) {
-        String path = "/jobs/recordInfo?taskId="
-                + URLEncoder.encode(Internal.requireText(taskId, "taskId"), StandardCharsets.UTF_8);
-        return call("GET", path, null, Map.of(), true, timeout, TaskRecord.class);
+        return toType(exchange("GET", taskPath(taskId), null, Map.of(), true, timeout, true, false), TaskRecord.class);
+    }
+
+    private static String taskPath(String taskId) {
+        return "/v1/tasks/" + Internal.encodePathSegment(Internal.requireText(taskId, "taskId"));
     }
 
     // Package-private so the asset namespaces share this one request pipeline: the same retries,
     // envelope checks and error mapping, rather than a second copy that drifts.
     <T> T call(String method, String path, Object body, Map<String, String> headers, boolean retryable,
                Duration timeout, Class<T> type) {
-        JsonNode data = callForData(method, path, body, headers, retryable, timeout);
+        return toType(exchange(method, path, body, headers, retryable, timeout, false, false), type);
+    }
+
+    private <T> T toType(JsonNode data, Class<T> type) {
         try {
             return mapper.treeToValue(data, type);
         } catch (JsonProcessingException failure) {
@@ -1411,8 +1408,13 @@ public final class SparkRayClient {
         }
     }
 
-    private JsonNode callForData(String method, String path, Object body, Map<String, String> extraHeaders,
-                                 boolean retryable, Duration timeout) {
+    // One request with bounded retries. unified: the path is under the root (/v1/...), success is a
+    // bare JSON object and a failure is {"error":{message,type,code}}; otherwise the path is under
+    // the base URL (/api/v1/...) and both success and failure are the {code,msg,data,request_id}
+    // envelope, whose data is returned. pricing: the request is a quote, where a 503 means pricing
+    // is unavailable.
+    private JsonNode exchange(String method, String path, Object body, Map<String, String> extraHeaders,
+                              boolean retryable, Duration timeout, boolean unified, boolean pricing) {
         String payload = serialize(body);
         Instant deadline = clock.instant().plus(timeout);
         SparkRayException lastFailure = null;
@@ -1425,8 +1427,8 @@ public final class SparkRayClient {
 
             HttpResponse<String> response;
             try {
-                response = http.send(buildRequest(method, path, payload, extraHeaders, remaining),
-                        BoundedResponseBody.handler(MAX_RESPONSE_BYTES));
+                response = http.send(buildRequest(method, (unified ? rootUrl : baseUrl) + path, payload,
+                        extraHeaders, remaining), BoundedResponseBody.handler(MAX_RESPONSE_BYTES));
             } catch (HttpTimeoutException timedOut) {
                 lastFailure = new SparkRayTimeoutException(timeout);
                 if (!retryable || attempt == maxRetries) {
@@ -1438,8 +1440,7 @@ public final class SparkRayClient {
             } catch (IOException failure) {
                 if (BoundedResponseBody.tooLarge(failure)) {
                     // Do not retry. This is not turbulence: the same broken intermediary will
-                    // emit exactly the same thing again, so four attempts just hit the ceiling
-                    // four times and make the failure slower to surface.
+                    // emit exactly the same thing again.
                     throw new SparkRayTransportException("the API response exceeded the local "
                             + MAX_RESPONSE_BYTES + "-byte ceiling; something between this client and the API"
                             + " is not answering with the API's own response", failure);
@@ -1458,56 +1459,83 @@ public final class SparkRayClient {
             }
 
             int status = response.statusCode();
-            JsonNode envelope;
+            JsonNode parsed;
+            SparkRayProtocolException unreadable = null;
             try {
-                envelope = mapper.readTree(response.body());
+                parsed = mapper.readTree(response.body());
+                if (parsed == null || !parsed.isObject()) {
+                    unreadable = new SparkRayProtocolException(unified ? "the response body was not a JSON object"
+                            : "the response body was not the documented {code,msg,data,request_id} envelope",
+                            status, null);
+                }
             } catch (JsonProcessingException malformed) {
-                SparkRayProtocolException failure =
-                        new SparkRayProtocolException("the response body was not JSON", status, malformed);
+                parsed = null;
+                unreadable = new SparkRayProtocolException("the response body was not JSON", status, malformed);
+            }
+            if (unreadable != null) {
+                // An empty or unreadable body behind a 429 / 5xx is an ambiguous outcome: retry it
+                // like the status alone (a create carries its key, so a retry cannot duplicate it).
                 if (retryable && attempt < maxRetries
                         && SparkRayApiException.RETRYABLE_HTTP_STATUS.contains(status)) {
-                    lastFailure = failure;
+                    lastFailure = unreadable;
                     logRetry(method, path, "an unreadable body behind HTTP " + status, attempt);
                     backOff(attempt, retryAfterOf(response), deadline);
                     continue;
                 }
-                throw failure;
-            }
-            if (envelope == null || !envelope.isObject()) {
-                throw new SparkRayProtocolException(
-                        "the response body was not the documented {code,msg,data,request_id} envelope", status, null);
+                throw unreadable;
             }
 
-            int code = envelope.path("code").asInt(0);
-            String requestId = envelope.path("request_id").asText("");
-            if (status / 100 != 2 || code != 200) {
-                String message = envelope.path("msg").asText("the request failed with HTTP " + status);
-                SparkRayApiException failure = new SparkRayApiException(message, status, code, requestId,
-                        retryAfterOf(response), failureReason(envelope.get("data")));
-                if (retryable && attempt < maxRetries && failure.transientFailure()
-                        && !outlastsBudget(failure.retryAfter().orElse(null), deadline)) {
-                    lastFailure = failure;
-                    logRetry(method, path, "HTTP " + status + " code " + code, attempt);
-                    backOff(attempt, failure.retryAfter().orElse(null), deadline);
-                    continue;
+            String headerRequestId = response.headers().firstValue("X-SparkRay-Request-Id")
+                    .orElse(response.headers().firstValue("X-Request-Id").orElse(""));
+            SparkRayApiException failure;
+            if (unified) {
+                if (status / 100 == 2) {
+                    return parsed;
                 }
-                throw failure;
+                JsonNode error = parsed.path("error");
+                String message = error.path("message").asText("");
+                failure = new SparkRayApiException(
+                        message.isEmpty() ? "the request failed with HTTP " + status : message, status, 0,
+                        headerRequestId, retryAfterOf(response), null, textOrNull(error.get("type")),
+                        textOrNull(error.get("code")), pricing);
+            } else {
+                int code = parsed.path("code").asInt(0);
+                String requestId = parsed.path("request_id").asText("");
+                if (status / 100 == 2 && code == 200) {
+                    JsonNode data = parsed.get("data");
+                    if (data == null || data.isNull()) {
+                        throw new SparkRayProtocolException("a successful envelope carried no data", status, null);
+                    }
+                    return data;
+                }
+                String message = parsed.path("msg").asText("the request failed with HTTP " + status);
+                failure = new SparkRayApiException(message, status, code,
+                        requestId.isEmpty() ? headerRequestId : requestId, retryAfterOf(response),
+                        failureReason(parsed.get("data")), null, null, pricing);
             }
-
-            JsonNode data = envelope.get("data");
-            if (data == null || data.isNull()) {
-                throw new SparkRayProtocolException("a successful envelope carried no data", status, null);
+            Duration retryAfter = failure.retryAfter().orElse(null);
+            if (retryable && attempt < maxRetries && failure.transientFailure()
+                    && !outlastsBudget(retryAfter, deadline)
+                    && (retryAfter == null || retryAfter.compareTo(MAX_RETRY_AFTER) <= 0)) {
+                lastFailure = failure;
+                logRetry(method, path, "HTTP " + status, attempt);
+                backOff(attempt, retryAfter, deadline);
+                continue;
             }
-            return data;
+            throw failure;
         }
         throw lastFailure == null
                 ? new SparkRayTransportException("the request produced no response")
                 : lastFailure;
     }
 
-    private HttpRequest buildRequest(String method, String path, String payload, Map<String, String> extraHeaders,
+    private static String textOrNull(JsonNode node) {
+        return node != null && node.isTextual() && !node.asText().isEmpty() ? node.asText() : null;
+    }
+
+    private HttpRequest buildRequest(String method, String url, String payload, Map<String, String> extraHeaders,
                                      Duration remaining) {
-        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path))
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url))
                 .timeout(remaining)
                 .header("Accept", "application/json")
                 .header("Accept-Language", errorLanguage)
@@ -1603,42 +1631,17 @@ public final class SparkRayClient {
         return false;
     }
 
-    private static Map<String, String> retentionHeaders(Duration retention) {
-        if (retention == null) {
-            return Map.of();
-        }
-        // Reject only the two cases that can be decided locally: a negative value, and a
-        // fractional second. The contract says the server clamps negatives to 0, clamps anything
-        // above the ceiling down to it, and ignores non-integer values outright — that leniency
-        // belongs to the server, so that a header meant only to be more conservative cannot fail
-        // an entire generation.
-        //
-        // The ceiling is deliberately not checked here: only the server knows the platform limit,
-        // and copying it into the client buries a constant that will expire. The value that
-        // actually took effect is read back from TaskRecord.retention. All four SDKs agree on
-        // this.
-        if (retention.isNegative()) {
-            throw new IllegalArgumentException("retention must not be negative");
-        }
-        if (retention.getNano() != 0) {
-            // Someone passing 1500 milliseconds did not mean "1 second". Truncating would be a
-            // silent shortening, and this header governs exactly when content is destroyed.
-            throw new IllegalArgumentException("retention must be a whole number of seconds");
-        }
-        return Map.of("X-SparkRay-Retention", Long.toString(retention.toSeconds()));
-    }
-
+    // Every create and retry carries a key. One generated here belongs to this one logical call and
+    // is reused by every retry exchange() makes of it, so a retry can never become a second task.
     private static Map<String, String> idempotencyHeaders(String idempotencyKey) {
-        if (idempotencyKey == null || idempotencyKey.isBlank()) {
-            return Map.of();
-        }
-        return Map.of("Idempotency-Key", requireIdempotencyKey(idempotencyKey));
+        String key = idempotencyKey == null ? UUID.randomUUID().toString() : requireIdempotencyKey(idempotencyKey);
+        return Map.of("Idempotency-Key", key);
     }
 
     static String requireIdempotencyKey(String idempotencyKey) {
         String value = Internal.requireHeaderValue(idempotencyKey, "idempotencyKey");
-        if (value.length() > 128) {
-            throw new IllegalArgumentException("idempotencyKey must be at most 128 characters");
+        if (value.length() > 255) {
+            throw new IllegalArgumentException("idempotencyKey must be at most 255 characters");
         }
         return value;
     }
