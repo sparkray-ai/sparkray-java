@@ -2,7 +2,8 @@
 
 # sparkray-java
 
-**Official Java SDK for [SparkRay](https://sparkray.ai)** — image, video, audio and text models behind one API.
+**Java SDK for [SparkRay](https://sparkray.ai)** — image, video and audio generation tasks, priced
+before you spend.
 
 [Get a key](https://sparkray.ai) · [Models](https://sparkray.ai/models) · [Docs](https://sparkray.ai/docs) · [Status](https://status.sparkray.ai)
 
@@ -10,363 +11,229 @@
 
 ---
 
-One endpoint in front of 142 model families across 214 callable endpoints, billed in USD per request
-rather than in credits. Media generation is asynchronous and quotable before you spend; text models
-speak the OpenAI, Anthropic and Gemini wire formats.
+SparkRay bills in USD, pay as you go. Media generation is asynchronous: you quote a request (free),
+create a task (paid; the quoted amount is reserved), and wait for the result. This package covers that
+lifecycle plus uploads, the asset library, balance, usage and webhook verification. Requires
+**Java 17+**; the only runtime dependency is Jackson (`jackson-databind` 2.12 or newer).
+
+## Install
+
+The package is not on Maven Central yet. Build it from source into your local Maven repository:
+
+```bash
+git clone https://github.com/sparkray-ai/sparkray-java.git
+cd sparkray-java
+mvn -B install
+```
+
+Then depend on it (Gradle: `mavenLocal()` and `implementation("ai.sparkray:sparkray-java:0.2.0")`):
 
 ```xml
 <dependency>
   <groupId>ai.sparkray</groupId>
   <artifactId>sparkray-java</artifactId>
-  <version>0.3.0</version>
+  <version>0.2.0</version>
 </dependency>
 ```
 
-Requires **Java 17+**. One dependency: **Jackson** (`com.fasterxml.jackson.core:jackson-databind`),
-**2.12 or newer** — that is the release where records became mappable, and the types here are
-records. Jackson is declared as a plain compile dependency, not `optional` and not shaded, so
-whichever version your project already has wins.
+After the first registry release the same coordinates will resolve from Maven Central without the
+clone.
 
-On the module path the client is `ai.sparkray`, pinned in the manifest rather than derived from the
-JAR file name.
+## Quickstart
 
-## Generate something
-
-```java
-SparkRayClient client = SparkRayClient.builder().apiKeyFromEnvironment().build();  // SPARKRAY_API_KEY
-
-CreateTaskRequest request = CreateTaskRequest.of(
-        "MODEL_ID_FROM_CATALOG",                      // copy a real id from listModels()
-        Map.of("prompt", "a lantern in fog"));
-
-TaskQuote quote = client.quote(request);              // free; reserves nothing
-System.out.println("this will cost at most " + quote.maxCharge());
-
-TaskRecord task = client.run(                         // createTask + waitForTerminal
-        request.withQuote(quote), UUID.randomUUID().toString());
-
-task.outputText().ifPresent(System.out::println);     // some endpoints answer in text, not files
-for (TaskAsset asset : task.assets()) {
-    asset.url().ifPresent(System.out::println);
-}
-```
-
-Build the input from that model's own `inputSchema` — every model has different fields, and
-`listModels(ModelFilter.all().withIncludeSchema(true))` returns them.
-
-**Check `outputText()` before walking `assets()`.** Transcription and similar endpoints put the
-whole result in the text field and return no files at all; a client that only looks for files
-reports a perfectly successful task as having produced nothing. A transcription that reports timing
-also has `transcript()`: the detected language, per-word start and end times and, for multichannel
-audio, one entry per channel.
-
-A layer decomposition returns a base image followed by transparent layers. Each asset's `layer()`
-holds its `zIndex` and, when `positioned()`, the `boundingBox` that places it on the base; stack them
-by ascending `zIndex` to rebuild the picture.
-
-## Start from a local file
-
-Image-to-video, face swap and image editing need your material on our side first. Upload returns a
-`sparkray://` URI; that is what goes into the input. A publicly reachable HTTPS URL can go in directly
-and needs no upload at all.
+Set `SPARKRAY_API_KEY` (keys start with `sk-sr-`). The example below runs as written: steps 1 and 2
+are free, and step 3, the paid one, runs only when you also set `SPARKRAY_RUN_PAID=1`. Replace
+`MODEL_ID_FROM_CATALOG` with an ID printed by step 1.
 
 ```java
-UploadedFile uploaded = client.uploadFile(Path.of("/path/to/reference.png"));
-// uploaded.uri() -> "sparkray://f/fil_..."
+import ai.sparkray.*;
+import java.io.InputStream;
+import java.math.BigDecimal;
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.Map;
 
-TaskRecord task = client.run(
-        CreateTaskRequest.of("MODEL_ID_FROM_CATALOG",
-                Map.of("image", uploaded.uri(), "prompt", "slow dolly in")),
-        UUID.randomUUID().toString());
-```
+public class Quickstart {
+    public static void main(String[] args) throws Exception {
+        SparkRayClient client = SparkRayClient.builder().apiKeyFromEnvironment().build();
 
-`uploadFile` is the three steps in one call. They are also public, for bytes that are streamed from
-somewhere else:
+        // 1. Free, read-only connectivity check: the model catalog.
+        for (ApiModel model : client.listModels().items()) {
+            System.out.println(model.model());
+        }
 
-```java
-UploadTicket ticket = client.createUploadUrl(UploadContentType.IMAGE_PNG, data.length);
-client.putUploadBytes(ticket, data);                  // goes to object storage, not to the API
-UploadedFile file = client.commitUploadedFile(ticket.fileId());
-```
+        // 2. Free quote: reserves nothing, creates nothing.
+        CreateTaskRequest request = CreateTaskRequest.of(
+                "MODEL_ID_FROM_CATALOG", Map.of("prompt", "a paper lantern in fog"));
+        TaskQuote quote = client.quote(request);
+        QuoteCheck check = SpendGuard.check(quote, new BigDecimal("0.50"));   // fails closed
+        System.out.println("would reserve " + quote.amountUsd() + " USD, worst case "
+                + check.worstCaseUsd().toPlainString() + " USD");
 
-Two things about the middle step fail opaquely if you reimplement it. The ticket's headers are part
-of what the presigned URL signed, so they are forwarded **unchanged** — drop one, rename one or
-helpfully add one and storage answers 403. And no SparkRay key is attached: the URL is itself the
-grant, and it points at storage rather than at us.
+        // 3. Paid, and only on explicit opt-in.
+        if (!"1".equals(System.getenv("SPARKRAY_RUN_PAID"))) {
+            return;
+        }
+        TaskRecord task = client.run(request, new BigDecimal("0.50"));
 
-Images are accepted to 10 MiB; audio, video and reference documents to 90 MiB; LoRA weights to
-2 GiB. The client refuses an oversized file locally, before the ticket is requested. Documents —
-PDF, Word, Excel, PowerPoint, Keynote, Pages, Numbers, plain text and Markdown — are for models whose
-schema asks for a reference file, and `uploadFile` infers their type from the extension like any
-other. A `.safetensors` file is sent as `application/octet-stream`
-(`UploadContentType.APPLICATION_OCTET_STREAM`); the commit checks that it is a complete safetensors
-file, and its URI goes in `loras[].path`. `uploadFile` streams from disk rather than reading the file
-into memory, but a file that size still needs a longer `uploadTimeout` than the 10-minute default
-unless the link sustains about 30 Mbps.
-
-## Asset library
-
-An upload's `sparkray://f/` URI lasts one day. Files you use again and again — a character portrait, a
-style reference, a voice sample — belong in the asset library instead: each saved file gets a stable
-`uri` of the form `sparkray://a/<id>` that works in any media field of model inputs sent with keys of
-the same workspace, until it is deleted. The library never hands out a public or permanent link.
-
-The key decides the library. A key created in your personal workspace reaches your personal library;
-a key created in a team workspace, by any member, reaches that team's shared library and never
-anyone's personal one. With a team key, what may change follows the current role of the member who
-created it: owner and admin can save, rename, favorite and delete anything; developer can save, and
-rename, favorite or delete what they saved; billing and readonly can only read and use assets.
-
-```java
-SparkRayAssets assets = client.assets();
-
-// Save the first output of one of your successful tasks (with a team key, one of the team's).
-// fromUrl(...) and fromUpload(fileId) work the same way. The required Idempotency-Key is added
-// for you; pass your own as a second argument to replay a save after an uncertain response.
-Asset hero = assets.create(CreateAssetRequest.fromTaskOutput("job_...", 0).withName("Hero portrait"));
-
-// Or upload a local file and save it in one call; the name defaults to the file name.
-Asset voice = assets.uploadFile(Path.of("voice-sample.wav"));
-
-// Later, in any request: the uri goes where the model's schema expects a file.
-Map<String, Object> input = Map.of("prompt", "Slow push-in, light rain", "image_url", hero.uri());
-
-// Every saved image, newest first, across all pages. Breaking out of the loop stops the fetching.
-for (Asset asset : assets.listAll(AssetFilter.all().withKind(AssetKind.IMAGE).withSearch("portrait"))) {
-    System.out.println(asset.uri() + " " + asset.name() + " " + asset.bytes());
-}
-```
-
-| Method | Returns |
-| --- | --- |
-| `assets().create(request)` / `create(request, idempotencyKey)` | The saved asset: `id`, `uri`, `name`, `kind`, `bytes`, `favorite`, `model`, `previewUrl`, ... |
-| `assets().uploadFile(path)` / `uploadFile(path, name)` / `uploadFile(path, contentType, name)` | Uploads with `uploadFile`, then saves; the saved asset |
-| `assets().list(filter)` | One `AssetPage`: `items()`, `nextCursor()` (absent on the last page), `hasMore()` |
-| `assets().listAll(filter)` | A lazy `Iterable<Asset>` over every matching asset |
-| `assets().get(id)` | One asset with a fresh `previewUrl` |
-| `assets().update(id, name, favorite)` | The updated asset; pass `null` for what should not change |
-| `assets().delete(id)` | `AssetDeleted`; the `uri` stops working at once |
-| `assets().usage()` | `AssetUsage`: `scope()` (which library, role, `canWrite`, `canTopUp`), plan, what is stored, limits |
-| `assets().characters().list(filter)` / `listAll(filter)` | Characters, newest first: `id`, `name`, `note`, `cover`, `assets` (the images in order), `count` |
-| `assets().characters().get(id)` | One character with its images in order |
-
-`AssetFilter` takes `withKind`, `withSources`, `withSearch` (sent as `q`), `withFavorite`,
-`withCollectionId`, `withSort`, `withCursor` and `withLimit`.
-
-- An asset id may be the bare `ast_...` id or the `sparkray://a/...` reference. A blank one is refused
-  locally, before any request.
-- `withFavorite(true)` lists only favorites and `withFavorite(false)` only the assets that are not;
-  `false` is sent, `null` leaves the filter out.
-- `AssetSort` is `RECENT` (the default, newest first), `OLDEST`, `NAME` or `SIZE`;
-  `AssetSort.fromWireValue` refuses anything else. A `nextCursor` only works with the sort it came
-  from; sending it with another one fails with `400`, which is thrown as it is and not retried.
-  `listAll` keeps your filter and sort on every page.
-- `update` sends only the fields you pass, so a favorite toggle leaves the name alone; passing
-  neither is refused locally.
-- Saving the same task output, upload or URL again returns the asset you already have.
-- `previewUrl` is a private preview signed for at most 20 minutes. Show it; store `uri`.
-- Storage unlocks with the owner's lifetime top-ups, and the owner's personal and team libraries
-  share one allowance. `usage()` reports the whole allowance; with a team key whose creator is not
-  the owner, `scope().canTopUp()` is false and `lifetimeTopup()` and `topupToNextTier()` are empty.
-- A refused call throws `SparkRayException` with a `reason()`: `asset_library_locked`,
-  `asset_library_full` and `asset_file_too_large` (400, plan limits; read `usage()` for the
-  numbers), `asset_daily_limit` (429, resets at 00:00 UTC, with `retryAfter()`),
-  `asset_storage_full` (503, temporary), `asset_permission_denied` (403, the team role does not
-  allow this change) and `asset_workspace_forbidden` (403, this key cannot reach that library, for
-  example because its creator left the team). `assetErrorReason()` maps the value onto
-  `AssetErrorReason`, which matches the contract; `reason()` carries any other value the server
-  sends unchanged, so keep a default branch. A daily-limit refusal is thrown at once rather than
-  after waiting out the request budget: its `Retry-After` runs until midnight UTC.
-
-```java
-try {
-    assets.create(CreateAssetRequest.fromUrl("https://example.com/still.png"));
-} catch (SparkRayException failure) {
-    if (failure.assetErrorReason().orElse(null) == AssetErrorReason.ASSET_LIBRARY_FULL) {
-        AssetUsage usage = assets.usage();
-        System.out.println("Full on " + usage.tier().name() + "; next plan: "
-                + usage.next().map(AssetPlan::name).orElse("none"));
-    } else {
-        throw failure;
+        // 4. The result: the task's asset list. Signed URLs are short-lived — download now, never store or log them.
+        int n = 0;
+        for (TaskAsset asset : task.assets()) {
+            String url = asset.url().orElseThrow();
+            try (InputStream in = URI.create(url).toURL().openStream()) {
+                Files.copy(in, Path.of("output-" + (++n)), StandardCopyOption.REPLACE_EXISTING);
+            }
+        }
+        task.outputText().ifPresent(System.out::println);   // some models answer in text instead
     }
 }
 ```
 
-### Favorites, folders and characters
-
-Every asset has a `favorite` flag; in a team library everyone sees the same favorites. Folders
-(collections in the API) and characters are created and arranged on the Assets page of the web app;
-the API reads them. Each asset also carries `model` and `modelName`, the model that generated it
-(empty strings for uploads and links).
+`run` is the guarded path: it quotes, refuses a missing or unusable price, refuses a worst case
+above your ceiling, creates the task with `expectedCost` set to the quoted amount (so a price that
+rose in between is refused by the service instead of reserved), and waits. The same steps by hand:
 
 ```java
-// Mark a favorite, then list only favorites in one folder, A to Z.
-assets.update(hero.uri(), null, true);
-AssetPage page = assets.list(AssetFilter.all()
-        .withFavorite(true).withCollectionId("col_...").withSort(AssetSort.NAME));
-
-// A character is a named, ordered set of images. Put its images, in order, into the model's
-// reference image field (getModel shows which field takes a list of images).
-AssetCharacter mia = assets.characters().get("ety_...");
-List<String> references = mia.uris();                     // ["sparkray://a/ast_...", ...]
+TaskQuote quote = client.quote(request);
+QuoteCheck check = SpendGuard.check(quote, new BigDecimal("0.50"));
+AcceptedTask accepted = client.createTask(request.withExpectedCost(check), null);   // paid
+TaskRecord task = client.waitForTerminal(accepted.taskId());
 ```
 
-An unknown folder, and an unknown character, both fail with `404`. Characters used to be called
-personas: existing `sparkray://p/<id>` references keep resolving to the same images, in your personal
-library only; new code should use the `sparkray://a/` references a character lists.
+A quote is an estimate, not a locked price. `AcceptedTask.estimatedCost()` is the amount reserved;
+`TaskRecord.cost()` is still the reservation while `settled()` is false and the final charge once
+it is true.
 
-See the asset library guide:
-[organizing](https://sparkray.ai/docs/media#asset-library-organize) and
-[characters](https://sparkray.ai/docs/media#asset-library-characters).
+## Tasks
 
-## Keep the result for less time
+| Call | Endpoint | Cost |
+| --- | --- | --- |
+| `client.quote(request)` | `POST /api/v1/jobs/quote` | free |
+| `client.createTask(request, idempotencyKey)` | `POST /v1/tasks` | paid |
+| `client.run(request, maxCostUsd)` | quote, check, create, wait | paid |
+| `client.getTask(taskId)` / `waitForTerminal(taskId)` | `GET /v1/tasks/{id}` | free |
+| `client.listTasks(filter)` / `listAllTasks(filter)` | `GET /v1/tasks` (cursor pages) | free |
+| `client.purgeTask(taskId)` | `DELETE /v1/tasks/{id}/content` | free |
+| `client.retryTask(taskId, idempotencyKey)` | `POST /api/v1/jobs/retry` | paid |
 
-Outputs and stored request text are kept for whatever the account is configured for. One task can
-ask for less:
+- A key only sees the tasks it created; another key's task ID answers 404.
+- `TaskRecord.reviewPending()` means the submission is being verified. The task exists and it is
+  not a failure: keep the ID, keep polling, never resubmit.
+- `waitForTerminal` polls every 2 s, backing off to 5 s, retries transient poll failures, and by
+  default waits until the task's `deadlineAt` plus 60 s. On timeout it throws
+  `SparkRayWaitTimeoutException` with `taskId()`: the task keeps running and is billed normally, so
+  resume polling rather than resubmitting.
+- `purgeTask` removes a settled task's inputs and outputs permanently; billing records stay. There
+  is no cancel.
+- `listAllTasks` walks the cursor pages for you; with `listTasks`, pass `page.nextCursor()` back via
+  `filter.withCursor(...)` and keep the rest of the filter unchanged.
 
-```java
-TaskRecord task = client.run(request, idempotencyKey, Duration.ofHours(1));
-task.retention().outputsExpireAt();                   // what was actually applied
-```
+## Errors and retries
 
-It only ever shortens. The service keeps the smallest of your value, the account setting and the
-platform maximum, so a request can never buy back a longer window than the account allows.
-`Duration.ZERO` is a real value: the outputs go as soon as the task reaches a terminal state.
-
-**The platform's ceiling is not checked here, on purpose.** It is the service's number, and a copy
-of it in this client would be a constant that goes stale in silence — it would start refusing a
-window the platform had already begun accepting. An oversized value is clamped rather than
-rejected, which is why `retention()` on the record, not the number you sent, is what was applied.
-
-`retryTask` takes no retention of its own: a retry inherits its source task's, so one task family
-never ends up with two different expiry times.
-
-## Balance, usage and history
-
-Three read-only calls, all free:
-
-```java
-Balance balance = client.getBalance();                          // account-wide
-UsageReport usage = client.getUsage(                            // this key only
-        LocalDate.of(2026, 9, 13), LocalDate.of(2026, 9, 20));  // [from, to)
-TaskPage page = client.listTasks(TaskFilter.all().withState(TaskState.FAILED));
-```
-
-**A balance is a budget indicator, not an admission decision.** Part of it can be grant money fenced
-to particular models, and part can be approved credit rather than cash — `balance.fundingSources()`
-is the breakdown, and an empty `modelSlugs` on a grant means *every* model, not none. The exact
-answer for one exact request is `quote()`, which runs the same admission rules and reserves nothing.
-
-**Usage is for reconciliation, not for progress.** It counts settled charges only, so a period
-still running always reads low; late settlement can change a past day; and it carries its own
-account-wide rate limit whose limiter fails closed, so polling it can lock every key on the account
-out of its own reporting. Follow one task with `waitForTerminal` instead.
-
-`listTasks` is scoped to the calling key — sibling keys and console generations are not in it — and
-returns metadata only. Walk the pages by moving the cursor and changing nothing else:
+Every failure is a `SparkRayException`, and `kind()` names it the same way whichever response
+dialect reported it (the job surface's numeric envelope codes, or the `/v1` surface's
+`{"error":{...}}`). `SparkRayApiException` also exposes `httpStatus()`, `businessCode()`,
+`errorType()`, `errorCode()`, `reason()`, `requestId()` (quote it to support) and `retryAfter()`.
 
 ```java
-TaskFilter filter = TaskFilter.all().withRange(from, to);   // pin the dates before walking
-TaskPage page = client.listTasks(filter);
-while (true) {
-    page.items().forEach(...);
-    if (!page.hasMore() || page.nextCursor() == null) break;
-    page = client.listTasks(filter.withCursor(page.nextCursor()));
+try {
+    client.run(request, new BigDecimal("0.50"));
+} catch (SparkRaySpendGuardException refused) {
+    // QUOTE_UNUSABLE or BUDGET_EXCEEDED: nothing was created.
+} catch (SparkRayWaitTimeoutException late) {
+    // Still running and billed: resume with client.waitForTerminal(late.taskId()).
+} catch (SparkRayException failure) {
+    switch (failure.kind()) {
+        case PRICE_CHANGED -> System.out.println("price rose; quote again and review it");
+        case INSUFFICIENT_BALANCE -> System.out.println("add funds");
+        case PERMISSION -> System.out.println("this key lacks the permission for this call");
+        default -> throw failure;
+    }
 }
 ```
 
-Pinning `from` and `to` matters for any walk that can cross midnight UTC. Left unset, the service
-recomputes its default window — `to` is tomorrow in UTC — for every request, so a walk that starts
-at 23:59 and continues at 00:01 asks two different questions and splices the answers together.
-Nothing reports that: the pages arrive, the loop ends, and the result is quietly wrong.
+| `kind()` | Meaning |
+| --- | --- |
+| `AUTHENTICATION` | Missing, unknown, revoked or expired key (401) |
+| `PERMISSION`, `MODEL_NOT_ALLOWED`, `IP_NOT_ALLOWED` | The key may not do this (403); adding funds does not help |
+| `INSUFFICIENT_BALANCE`, `SPEND_CAP_EXCEEDED`, `BILLING` | 402 |
+| `PRICE_CHANGED` | The reservation would exceed `expectedCost` (409); nothing was created |
+| `IDEMPOTENCY_CONFLICT`, `CONFLICT` | Same key with a different request, or another 409 |
+| `RATE_LIMIT` | 429, retried automatically |
+| `CONCURRENCY_LIMIT` | Too many active tasks (429); surfaced at once, clears when a task finishes |
+| `NOT_FOUND`, `GONE`, `INVALID_REQUEST` | 404, 410, 400 / 413 |
+| `PRICING_UNAVAILABLE`, `SERVER` | 503 on a quote or create; other 5xx |
+| `QUOTE_UNUSABLE`, `BUDGET_EXCEEDED` | Raised locally by the spend guard |
+| `WAIT_TIMEOUT`, `TASK_FAILED` | The wait ran out (carries the task ID); the task ended failed / expired / canceled |
+| `WEBHOOK_VERIFICATION`, `TRANSPORT`, `TIMEOUT`, `PROTOCOL`, `UPLOAD` | Local failures |
 
-## Callbacks
+**Idempotency.** Every create and retry carries an `Idempotency-Key`. Pass `null` and a UUID is
+generated for that call and reused for each of its automatic retries, so a retry never creates a
+second task. Keep your own key when you might resend after an uncertain outcome (a timeout, a
+restart): the same key with the same request returns the original task; the same key with a changed
+request is refused with 409, and a changed request needs a new key.
 
-Set `callBackUrl` on the request and the terminal record is delivered to you. Verify it before you
-believe it:
+**Automatic retries** (2 by default, exponential backoff with jitter from 0.5 s up to 8 s):
+reads, quotes, purges and keyed creates are retried on network errors, timeouts, 429 and
+500 / 502 / 503 / 504. `Retry-After` is honoured when present; one longer than 60 s is returned to
+you as the error instead of slept through. 400, 401, 402, 403, 404 and 409 are never retried.
+
+## Webhooks
+
+Pass a public HTTPS URL with `request.withCallBackUrl(url)` (sent as `webhookUrl`). Deliveries carry
+`X-SparkRay-Event`, `X-SparkRay-Delivery`, `X-SparkRay-Timestamp` and
+`X-SparkRay-Signature: v1=<hex>` (plus `X-SparkRay-Previous-Signature` during a secret rotation).
+Events are `task.succeeded`, `task.failed` (read the state: failed, expired or canceled) and
+`webhook.test`.
 
 ```java
 CallbackSignatureVerifier verifier =
         new CallbackSignatureVerifier(System.getenv("SPARKRAY_WEBHOOK_SECRET"));
 
-byte[] body = request.getInputStream().readAllBytes();   // the raw bytes, never re-serialized
-WebhookDelivery delivery = verifier.verify(body, request::getHeader);
-delivery.task().ifPresent(record -> { /* the same record getTask returns */ });
+byte[] body = request.getInputStream().readAllBytes();      // the raw bytes, before any JSON parsing
+WebhookDelivery delivery = verifier.verify(body, request::getHeader);   // throws when not authentic
 ```
 
-Three ways this goes wrong, all of which the class avoids: re-serializing the body before verifying
-(`readValue` then `writeValueAsString` changes the bytes, and the digest never matches again),
-comparing signatures with `equals` (it returns on the first differing byte, which is a measurable
-timing difference), and skipping the freshness check (a valid signature stays valid forever, so a
-captured delivery can be replayed).
+The signature is HMAC-SHA256 over `"<timestamp>.<raw body>"`, compared in constant time, and a
+timestamp more than 300 s away is rejected. Answer 2xx quickly, deduplicate on
+`delivery.delivery()`, and treat the delivery as a hint: `client.getTask(delivery.taskId())` is the
+authoritative record.
 
-Deliveries are retried. Deduplicate on `delivery.deliveryId()`.
+## Spend safety
 
-The class is named for the scheme it implements: the `callBackUrl` signature, with its three
-`X-Webhook-*` headers. It is not a general-purpose webhook verifier, and a delivery signed under
-some other scheme is rejected here as a mismatch.
+- `quote` is free and read-only; `createTask`, `run` and `retryTask` are paid.
+- `SpendGuard.check` fails closed: a missing, empty, malformed, zero or negative amount is no price,
+  and no task is created. The worst case is `max(amountUsd, maxAmountUsd)`. All money is `BigDecimal`.
+- A guarded create sends `expectedCost` exactly as quoted; a 409 `PRICE_CHANGED` is never
+  resubmitted at the higher price.
+- `getBalance()` returns `balance`, `available`, `held` and `currency` in USD. A positive balance does
+  not guarantee the next task is admitted; the quote is the price signal for one request.
 
-## Errors
+## Uploads, assets, balance and usage
 
-Every failure is a `SparkRayException`, which is sealed, so a `switch` over the taxonomy is exhaustive:
+```java
+UploadedFile file = client.uploadFile(Path.of("reference.png"));   // upload ticket, PUT, commit
+CreateTaskRequest edit = CreateTaskRequest.of("MODEL_ID_FROM_CATALOG",
+        Map.of("image", file.uri(), "prompt", "slow dolly in"));  // sparkray://f/... lasts up to 24 h
 
-| Type | Means |
-| --- | --- |
-| `SparkRayException` | the service answered, and the answer was no |
-| `SparkRayProtocolException` | something answered, but not with our envelope — a proxy, a captive portal, a wrong base URL |
-| `SparkRayTransportException` | no usable answer: DNS, TLS, a dropped connection |
-| `SparkRayTimeoutException` | a local request budget elapsed. Outcome unknown, not "did not happen" |
-| `SparkRayWaitTimeoutException` | polling gave up. The task is still running and still billable; the exception carries its id |
-| `SparkRayUploadException` | object storage refused the presigned PUT |
-| `SparkRayWebhookException` | an inbound delivery was not authentic, fresh and well-formed |
+Asset saved = client.assets().uploadFile(Path.of("reference.png")); // long-lived sparkray://a/...
+Balance balance = client.getBalance();
+UsageReport usage = client.getUsage();
+```
 
-Branch on `businessCode()`, never on the message — messages are prose, they are translated, and
-they are not part of the contract. **HTTP 503 is shared by three different business codes**, so the
-status alone cannot tell you what to do:
+The asset library (`client.assets()`) needs the `read_assets` / `manage_assets` permissions; balance
+needs `read_balance` and usage `read_usage`.
 
-| Code | Meaning | What to do |
-| --- | --- | --- |
-| `40003` | uploaded bytes do not match their ticket | start over from a fresh ticket; committing again cannot fix it |
-| `40004` | no deployment serves that parameter combination | change the parameter named in the message |
-| `40201` | insufficient balance | add funds |
-| `40310` | the account has not verified its email address | open the verification link; the same key then works |
-| `40901` | the price moved before the task was created | quote again, keep the same idempotency key |
-| `503` | a dependency is briefly unavailable | back off by `Retry-After` |
-| `50301` | no usable deployment or price right now | back off, or pick another model |
-| `50302` | a synchronous generation failed upstream and was refunded | retry under a **new** idempotency key; the original one replays the failure |
+## Troubleshooting
 
-When the failure carries a machine-readable `data.reason` — the asset library's refusals do —
-`reason()` returns it verbatim and `assetErrorReason()` maps it; branch on those rather than on the
-message.
-
-`remediation()` returns the same advice at runtime, and `describe()` puts status, code, request id,
-reason, message and advice on one line for a log record. Quote `requestId()` to support.
-
-## Two things that will save you money
-
-**Keep one idempotency key per submission.** Reuse it for every resend, including after a timeout.
-A lost response does not prove the task was not created — a fresh key turns an unknown outcome into
-a second paid task. This is also why `createTask` retries automatically **only** when you passed a
-key: without one, a retry after a timeout would be a second generation and a second charge.
-
-**A task that succeeds is charged, even if the result disappoints.** `quote()` reserves nothing and
-creates nothing, so quote first when the price matters. `createTask` holds
-`estimatedCost` and that hold is the ceiling: unused funds come back, and nothing above it is
-collected later.
-
-## What this package does not do
-
-**Text models.** They speak the OpenAI, Anthropic and Gemini wire formats — the established Java
-clients for those already work against `https://api.sparkray.ai/v1` with the same key. Duplicating
-them here would just be a worse version of something you can already use.
-
-Chat models that read images, video or audio still need this package for one thing: getting a local
-file to them. Upload it here and put the returned `sparkray://f/…` URI in an `image_url`, `video_url`
-or `audio_url` content part. Uploaded images also keep the up-front hold small, and an `audio_url`
-part accepts only an uploaded file.
-
-**Client-side applications.** Never ship this key inside an Android app, a desktop binary or
-anything else a user can open. Call from your server.
+- **401** — `SPARKRAY_API_KEY` is unset, mistyped, revoked or expired.
+- **403 with `PERMISSION`** — the key lacks the capability for that call (for example `run_models`,
+  `read_tasks` or `purge_tasks`). Create a key with it; topping up does not help.
+- **`QUOTE_UNUSABLE`** — the quote carried no usable price, so nothing was spent. Retry the quote later.
+- **`WAIT_TIMEOUT`** — the task is still running; call `waitForTerminal(taskId)` again.
+- **Never ship the key** in a mobile app, desktop binary or browser code. Call from your server.
 
 ## Development
 
@@ -374,24 +241,11 @@ anything else a user can open. Call from your server.
 mvn -B verify
 ```
 
-Runs the unit suite against a local `com.sun.net.httpserver` stub, plus the contract drift check.
-That check compares `contracts/openapi.yaml` against the published contract at
-`https://sparkray.ai/docs/openapi.yaml` and then re-checks every enum this package hard-codes
-against it, because a contract that grows a value without the client growing it does not fail
-anywhere — it just rejects the new value locally, silently. It needs no credentials: public
-contract, public repository.
+Runs the unit suite offline against a local `com.sun.net.httpserver` stub, including the contract
+checks against the pinned `contracts/openapi.yaml`. Comparing that file with the published contract
+needs the network and is opt-in: `SPARKRAY_CHECK_LIVE_CONTRACT=1 mvn -B verify`.
 
 ## Links
 
 - [Documentation](https://sparkray.ai/docs)
-- [API reference](https://sparkray.ai/docs/api-reference)
-
----
-
-<div align="center">
-<sub>
-
-Also available in [TypeScript](https://github.com/sparkray-ai/sparkray-sdk) · [Python](https://github.com/sparkray-ai/sparkray-python) · [Go](https://github.com/sparkray-ai/sparkray-go) · [PHP](https://github.com/sparkray-ai/sparkray-php) · **Java**
-
-</sub>
-</div>
+- [Changelog](CHANGELOG.md)

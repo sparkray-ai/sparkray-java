@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.2.0 — Unreleased
+
+### Added
+- `SpendGuard` and `QuoteCheck`: the fail-closed spend guard with `BigDecimal` money (usable amount
+  > 0, worst case `max(amountUsd, maxAmountUsd)`, optional ceiling).
+- `SparkRayClient.run(request, maxCostUsd[, idempotencyKey])`: quote, check, create with
+  `expectedCost`, wait; raises `SparkRayTaskFailedException` for a failed, expired or canceled task.
+- `SparkRayErrorKind` and `SparkRayException.kind()`, covering both response dialects;
+  `SparkRayApiException.errorType()` / `errorCode()` for `/v1` errors.
+- `SparkRaySpendGuardException` (`QUOTE_UNUSABLE`, `BUDGET_EXCEEDED`) and `SparkRayTaskFailedException`.
+- `listAllTasks(filter)` cursor walk; `retryTask(taskId, key, expectedCost)`;
+  `CreateTaskRequest.withExpectedCost(...)`; `TaskRecord.reviewPending()`;
+  `TaskErrorCode.REVIEW_PENDING` and `SUBMISSION_REJECTED`.
+
+### Changed
+- Task create, get, list and purge use the unified endpoints: `POST /v1/tasks` (202, top-level
+  `taskId`), `GET /v1/tasks/{id}`, `GET /v1/tasks` (`data`, `has_more`, `next_cursor`) and
+  `DELETE /v1/tasks/{id}/content`.
+- `TaskQuote` models the real quote fields (`amountUsd`, `amount`, `maxAmountUsd`, `serverTime`,
+  `priceType` ...). The quote request sends only `model` and `input`.
+- `CreateTaskRequest` sends the webhook as `webhookUrl` and has no quote token.
+- Every create and retry carries an `Idempotency-Key`; one is generated when you pass `null` and is
+  reused by the client's own retries. Keys may be up to 255 characters.
+- Retries: 2 by default; 42901 / "too many active tasks" and any `Retry-After` above 60 s are
+  surfaced at once; 408 is no longer retried. A 5xx with an empty or unreadable body is retried.
+- `waitForTerminal` defaults to the task's `deadlineAt` plus 60 s, polls at most every 5 s, keeps
+  polling through `review_pending` and transient poll failures.
+- `Balance` is `balance`, `available`, `held`, `currency`.
+- `CallbackSignatureVerifier` implements the contract scheme: `X-SparkRay-Signature: v1=<hex>`
+  HMAC-SHA256 over `"<timestamp>.<raw body>"`, `X-SparkRay-Previous-Signature`, 300 s tolerance.
+  `WebhookDelivery` carries the event, delivery ID and task fields.
+- `contracts/openapi.yaml` is the canonical v2 contract. The live contract comparison is opt-in.
+
+### Removed
+- `quoteId`, `estimatedCost`, `maxCharge`, `expiresAt` on quotes; `TaskQuote.expired`;
+  `CreateTaskRequest.withQuote` and `quoteId`.
+- `run(request, key)` without a ceiling, and the `createTask` / `run` overloads taking a retention
+  `Duration` (no handler reads the header).
+- `SparkRayAssets.characters()`, `SparkRayAssets.usage()`, `AssetFilter.withEntityId` and the
+  types behind them (routes not in the contract); `SparkRayApiException.assetErrorReason()` and
+  `AssetErrorReason`; the funding breakdown on `Balance` (`FundingOverview`, `FundingGrant`,
+  `CreditFacility`).
+- `AcceptedTask.deadlineAt` (not sent by the API).
+
+### Fixed
+- `SparkRayApiException.java` declared a class extending itself, so 0.1.0 sources could not compile.
+- `review_pending` was read as a failure.
+
 ## 0.1.0 - 2026-12-09
 
 - Initial public release of `ai.sparkray:sparkray-java`.
