@@ -26,20 +26,7 @@ import org.junit.jupiter.api.Test;
 class AccountAndHistoryTest {
 
     private static final String BALANCE = """
-            {"available":"12.3456","held":"0.9","total":"13.2456",
-             "funding":{"balanceUsd":"12.3456","heldUsd":"0.9","prepaidAvailableUsd":"2.3456",
-              "grantAvailableUsd":"10.00","cashShortfallUsd":"0",
-              "credit":{"enabled":true,"limitUsd":"50","availableUsd":"50","usedUsd":"0","heldUsd":"0",
-               "expiresAt":null,"status":"active","version":7},
-              "grants":[
-               {"id":"gr_open","name":"launch","amountUsd":"10","availableUsd":"10","heldUsd":"0",
-                "spentUsd":"0","status":"active","startsAt":"2026-09-01T00:00:00Z","expiresAt":null,
-                "modelSlugs":[],"customerMemo":"welcome","createdAt":"2026-09-01T00:00:00Z"},
-               {"id":"gr_fenced","name":"video trial","amountUsd":"5","availableUsd":"5","heldUsd":"0",
-                "spentUsd":"0","status":"active","startsAt":"2026-09-01T00:00:00Z",
-                "expiresAt":"2026-12-01T00:00:00Z","modelSlugs":["publisher/model-2.0/text-to-video"],
-                "customerMemo":"","createdAt":"2026-09-01T00:00:00Z"}],
-              "grantsHasMore":false},
+            {"balance":"12.345600000","available":"12.345600000","held":"0.900000000","currency":"USD",
              "someFieldAddedNextYear":true}""";
 
     private static final String USAGE = """
@@ -66,35 +53,17 @@ class AccountAndHistoryTest {
              "hasMore":false}""";
 
     @Test
-    @DisplayName("the balance separates wallet money from grants and approved credit")
+    @DisplayName("the balance reads balance, available, held and currency as exact decimals")
     void balance() throws Exception {
         try (StubServer server = new StubServer().onData("/api/v1/chat/credit", BALANCE)) {
             Balance balance = server.client().getBalance();
 
-            assertEquals(new BigDecimal("12.3456"), balance.available());
-            assertEquals(new BigDecimal("0.9"), balance.held());
-            assertEquals(new BigDecimal("13.2456"), balance.total());
+            assertEquals(new BigDecimal("12.345600000"), balance.balance());
+            assertEquals(new BigDecimal("12.345600000"), balance.available());
+            assertEquals(new BigDecimal("0.900000000"), balance.held());
+            assertEquals("USD", balance.currency());
             assertEquals("/api/v1/chat/credit", server.first("/chat/credit").path());
             assertEquals("GET", server.first("/chat/credit").method());
-
-            FundingOverview funding = balance.fundingSources().orElseThrow();
-            assertEquals("2.3456", funding.prepaidAvailableUsd(),
-                    "unrestricted money is the part that pays for anything, and it is not the headline figure");
-            assertEquals("10.00", funding.grantAvailableUsd());
-            assertFalse(funding.grantsHasMore());
-
-            CreditFacility credit = funding.creditFacility().orElseThrow();
-            assertTrue(credit.enabled());
-            assertEquals("50", credit.limitUsd());
-            assertEquals(7L, credit.version());
-            assertTrue(credit.expiry().isEmpty(), "a null expiry is 'never', not an unreadable date");
-
-            assertEquals(2, funding.grants().size());
-            assertTrue(funding.grants().get(0).appliesToEveryModel(),
-                    "an empty model list means every model; reading it as 'none' hides usable money");
-            assertFalse(funding.grants().get(1).appliesToEveryModel());
-            assertEquals("publisher/model-2.0/text-to-video", funding.grants().get(1).modelSlugs().get(0));
-            assertEquals(Instant.parse("2026-12-01T00:00:00Z"), funding.grants().get(1).expiry().orElseThrow());
         }
     }
 

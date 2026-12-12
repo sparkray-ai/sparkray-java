@@ -229,7 +229,6 @@ class AssetLibraryTest {
                     .withSearch("hero portrait")
                     .withFavorite(true)
                     .withCollectionId(" col_moodboard ")
-                    .withEntityId("ety_mia")
                     .withSort(AssetSort.NAME)
                     .withCursor("c1")
                     .withLimit(20));
@@ -250,7 +249,6 @@ class AssetLibraryTest {
             assertEquals("hero portrait", query.get("q"));
             assertEquals("true", query.get("favorite"));
             assertEquals("col_moodboard", query.get("collectionId"), "ids are trimmed before they are sent");
-            assertEquals("ety_mia", query.get("entityId"));
             assertEquals("name", query.get("sort"));
             assertEquals("c1", query.get("cursor"));
             assertEquals("20", query.get("limit"));
@@ -279,15 +277,13 @@ class AssetLibraryTest {
     }
 
     @Test
-    @DisplayName("a blank folder or character id never leaves, and an unknown folder's 404 is thrown as-is")
+    @DisplayName("a blank folder id never leaves, and an unknown folder's 404 is thrown as-is")
     void blankFilterIdsAndUnknownFolder() throws Exception {
         try (StubServer server = scripted(Reply.fail(404, null))) {
             SparkRayClient client = client(server, 2);
 
             assertThrows(IllegalArgumentException.class,
                     () -> client.assets().list(AssetFilter.all().withCollectionId("  ")));
-            assertThrows(IllegalArgumentException.class,
-                    () -> client.assets().list(AssetFilter.all().withEntityId("")));
             assertThrows(IllegalArgumentException.class,
                     () -> client.assets().list(AssetFilter.all().withCollectionId("col\nx")));
             assertThrows(IllegalArgumentException.class, () -> AssetFilter.all().withLimit(0));
@@ -488,81 +484,6 @@ class AssetLibraryTest {
     }
 
     @Test
-    @DisplayName("usage maps the plan, the limits and the scope, and the two amounts are optional")
-    void usage() throws Exception {
-        String plan = "{\"id\":\"plus\",\"name\":\"Plus\",\"minTopupUsd\":\"10\",\"maxBytes\":524288000,"
-                + "\"maxCount\":200,\"maxFileBytes\":104857600}";
-        String limits = "{\"tier\":\"plus\",\"maxCount\":200,\"maxBytes\":524288000,\"maxFileBytes\":104857600,"
-                + "\"globalMaxBytes\":0,\"nameMaxChars\":80}";
-        String owner = "{\"tier\":" + plan + ",\"usage\":{\"count\":3,\"bytes\":4096},\"limits\":" + limits
-                + ",\"full\":false,\"nextTier\":null,\"tiers\":[" + plan + "],\"dailyCreateLimit\":200,"
-                + "\"createdToday\":1,\"lifetimeTopupUsd\":\"25\",\"scope\":{\"workspaceId\":\"ws_me\","
-                + "\"personal\":true,\"role\":\"owner\",\"canWrite\":true,\"canTopUp\":true}}";
-        String developer = "{\"tier\":" + plan + ",\"usage\":{\"count\":3,\"bytes\":4096},\"limits\":" + limits
-                + ",\"full\":false,\"nextTier\":{\"id\":\"pro\",\"name\":\"Pro\",\"minTopupUsd\":\"100\","
-                + "\"maxBytes\":1073741824,\"maxCount\":400,\"maxFileBytes\":104857600},\"tiers\":[" + plan + "],"
-                + "\"dailyCreateLimit\":200,\"createdToday\":0,\"scope\":{\"workspaceId\":\"ws_team\","
-                + "\"personal\":false,\"role\":\"developer\",\"canWrite\":true,\"canTopUp\":false}}";
-        try (StubServer server = scripted(Reply.ok(owner), Reply.ok(developer))) {
-            SparkRayAssets assets = server.client().assets();
-
-            AssetUsage mine = assets.usage();
-            assertEquals("/api/v1/assets/usage", server.first("/assets").path());
-            assertEquals("GET", server.first("/assets").method());
-            assertEquals("Plus", mine.tier().name());
-            assertEquals(3L, mine.stored().count());
-            assertEquals(4096L, mine.stored().bytes());
-            assertEquals(80, mine.limits().nameMaxChars());
-            assertEquals(524288000L, mine.limits().maxBytes());
-            assertEquals(Optional.of("25"), mine.lifetimeTopup());
-            assertTrue(mine.next().isEmpty(), "null on the highest plan is 'no next plan', not a parse failure");
-            assertTrue(mine.scope().personal());
-            assertEquals(1, mine.tiers().size());
-
-            AssetUsage team = assets.usage();
-            assertFalse(team.scope().canTopUp());
-            assertEquals("developer", team.scope().role());
-            assertTrue(team.lifetimeTopup().isEmpty(), "omitted when the caller may not top up");
-            assertTrue(team.topupToNextTier().isEmpty());
-            assertEquals("Pro", team.next().orElseThrow().name());
-        }
-    }
-
-    // ── characters ──────────────────────────────────────────────────────
-
-    @Test
-    @DisplayName("characters.list reads one page, and characters.get one character with its images in order")
-    void charactersListAndGet() throws Exception {
-        try (StubServer server = scripted(
-                Reply.ok("{\"items\":[" + character("ety_mia") + "],\"nextCursor\":\"ec2\"}"),
-                Reply.ok(character("ety_mia")),
-                Reply.ok("{\"items\":[]}"))) {
-            SparkRayAssetCharacters characters = server.client().assets().characters();
-
-            AssetCharacterPage first = characters.list(AssetCharacterFilter.all()
-                    .withAssetId("sparkray://a/ast_front").withLimit(10).withCursor("ec1"));
-            AssetCharacter mia = characters.get(" ety_mia ");
-            AssetCharacterPage empty = characters.list();
-
-            assertEquals("ec2", first.nextCursor());
-            assertTrue(first.hasMore());
-            assertFalse(empty.hasMore());
-            assertEquals(List.of("sparkray://a/ast_front", "sparkray://a/ast_side"), mia.uris());
-            assertEquals("ast_front", mia.coverImage().orElseThrow().id());
-            assertEquals(2, mia.count());
-
-            StubServer.Recorded listed = server.recorded().get(0);
-            assertEquals("/api/v1/assets/entities", pathOnly(listed));
-            assertEquals("ast_front", query(listed).get("assetId"), "a sparkray://a/ reference is unwrapped");
-            assertEquals("10", query(listed).get("limit"));
-            assertEquals("ec1", query(listed).get("cursor"));
-            assertEquals("GET /api/v1/assets/entities/ety_mia",
-                    server.recorded().get(1).method() + " " + server.recorded().get(1).path());
-            assertEquals("/api/v1/assets/entities", server.recorded().get(2).path(), "no filters, no query string");
-        }
-    }
-
-    @Test
     @DisplayName("a kind or source added after this release parses as UNKNOWN, and new fields are ignored")
     void unknownValuesParse() throws Exception {
         Asset future = MAPPER.readValue("""
@@ -577,76 +498,13 @@ class AssetLibraryTest {
         assertTrue(future.generatedBy().isEmpty(), "an empty model means the asset was not generated");
     }
 
-    @Test
-    @DisplayName("a character without images has no cover, and that is not a parse failure")
-    void characterWithoutImages() throws Exception {
-        AssetCharacter empty = MAPPER.readValue("""
-                {"id":"ety_new","kind":"character","name":"New","note":"","coverAssetId":"","cover":null,
-                 "assets":[],"count":0,"createdAt":"2026-10-12T08:00:00Z","updatedAt":"2026-10-12T08:00:00Z"}""",
-                AssetCharacter.class);
-
-        assertTrue(empty.coverImage().isEmpty());
-        assertTrue(empty.uris().isEmpty());
-    }
-
-    @Test
-    @DisplayName("characters.listAll follows nextCursor and refuses a cursor that repeats")
-    void charactersListAll() throws Exception {
-        try (StubServer server = scripted(
-                Reply.ok("{\"items\":[" + character("ety_1") + "],\"nextCursor\":\"ec2\"}"),
-                Reply.ok("{\"items\":[" + character("ety_2") + "]}"))) {
-            List<String> ids = new ArrayList<>();
-            for (AssetCharacter item : server.client().assets().characters()
-                    .listAll(AssetCharacterFilter.all().withLimit(1))) {
-                ids.add(item.id());
-            }
-
-            assertEquals(List.of("ety_1", "ety_2"), ids);
-            assertEquals(java.util.Arrays.asList(null, "ec2"),
-                    server.recorded().stream().map(r -> query(r).get("cursor")).toList());
-            assertTrue(server.recorded().stream().allMatch(r -> "1".equals(query(r).get("limit"))));
-        }
-
-        try (StubServer server = scripted(
-                Reply.ok("{\"items\":[" + character("ety_1") + "],\"nextCursor\":\"same\"}"),
-                Reply.ok("{\"items\":[" + character("ety_2") + "],\"nextCursor\":\"same\"}"))) {
-            SparkRayProtocolException loop = assertThrows(SparkRayProtocolException.class, () -> {
-                for (AssetCharacter ignored : server.client().assets().characters().listAll()) {
-                    assertTrue(ignored.id().startsWith("ety_"));
-                }
-            });
-            assertTrue(loop.getMessage().contains("character listing returned a cursor it had already returned"));
-        }
-    }
-
-    @Test
-    @DisplayName("an unknown character is a 404 thrown as-is, and a blank id or reference never leaves")
-    void unknownOrBlankCharacter() throws Exception {
-        try (StubServer server = scripted(Reply.fail(404, null))) {
-            SparkRayClient client = client(server, 2);
-
-            SparkRayApiException missing =
-                    assertThrows(SparkRayApiException.class, () -> client.assets().characters().get("ety_gone"));
-            assertEquals(404, missing.httpStatus());
-            assertEquals(404, missing.businessCode());
-            assertEquals(1, server.recorded().size(), "a 404 is not retried");
-            assertEquals("/api/v1/assets/entities/ety_gone", server.first("/entities").path());
-
-            assertThrows(IllegalArgumentException.class, () -> client.assets().characters().get("   "));
-            assertThrows(IllegalArgumentException.class,
-                    () -> client.assets().characters().list(AssetCharacterFilter.all().withAssetId("sparkray://a/")));
-            assertThrows(IllegalArgumentException.class, () -> AssetCharacterFilter.all().withLimit(0));
-            assertEquals(1, server.recorded().size());
-        }
-    }
-
     // ── reasons ─────────────────────────────────────────────────────────
 
     @Test
     @DisplayName("data.reason becomes SparkRayApiException.reason(), unknown values included and non-strings dropped")
     void reasonsArePassedThrough() throws Exception {
         try (StubServer server = scripted(
-                Reply.fail(400, "\"data\":{\"reason\":\"asset_library_full\"}"),
+                Reply.fail(409, "\"data\":{\"reason\":\"LIBRARY_FULL\"}"),
                 Reply.fail(400, "\"data\":{\"reason\":\"asset_reason_from_the_future\"}"),
                 Reply.fail(400, null),
                 Reply.fail(400, "\"data\":{\"reason\":42}"),
@@ -658,45 +516,45 @@ class AssetLibraryTest {
                         () -> assets.create(CreateAssetRequest.fromUpload("fil_1"))));
             }
 
-            assertEquals(Optional.of("asset_library_full"), failures.get(0).reason());
-            assertEquals(Optional.of(AssetErrorReason.ASSET_LIBRARY_FULL), failures.get(0).assetErrorReason());
-            assertTrue(failures.get(0).remediation().contains("allowance is used up"), failures.get(0).remediation());
-            assertTrue(failures.get(0).describe().contains("reason=asset_library_full"), failures.get(0).describe());
+            assertEquals(Optional.of("LIBRARY_FULL"), failures.get(0).reason());
+            assertEquals(409, failures.get(0).httpStatus());
+            assertTrue(failures.get(0).remediation().contains("asset library is full"), failures.get(0).remediation());
+            assertTrue(failures.get(0).describe().contains("reason=LIBRARY_FULL"), failures.get(0).describe());
 
             assertEquals(Optional.of("asset_reason_from_the_future"), failures.get(1).reason(),
                     "a reason the service adds later still reaches the caller, verbatim");
-            assertTrue(failures.get(1).assetErrorReason().isEmpty());
             assertTrue(failures.get(2).reason().isEmpty());
             assertFalse(failures.get(2).describe().contains("reason="));
             assertTrue(failures.get(3).reason().isEmpty(), "a reason that is not a string is no reason");
             assertTrue(failures.get(4).reason().isEmpty(), "an empty reason is no reason");
-            for (SparkRayApiException failure : failures) {
+            for (SparkRayApiException failure : failures.subList(1, failures.size())) {
                 assertEquals(400, failure.httpStatus());
                 assertEquals(400, failure.businessCode());
+            }
+            for (SparkRayApiException failure : failures) {
                 assertEquals("req_fail", failure.requestId());
             }
         }
     }
 
     @Test
-    @DisplayName("a key that cannot reach the library gets a 403 with its reason, thrown as-is and not retried")
+    @DisplayName("a key without the read_assets permission gets a 403, thrown as-is and not retried")
     void forbiddenLibrary() throws Exception {
-        try (StubServer server = scripted(Reply.fail(403, "\"data\":{\"reason\":\"asset_workspace_forbidden\"}"))) {
+        try (StubServer server = scripted(Reply.fail(403, null))) {
             SparkRayApiException forbidden =
                     assertThrows(SparkRayApiException.class, () -> client(server, 2).assets().list());
 
             assertEquals(403, forbidden.httpStatus());
-            assertEquals(Optional.of(AssetErrorReason.ASSET_WORKSPACE_FORBIDDEN), forbidden.assetErrorReason());
+            assertTrue(forbidden.reason().isEmpty());
             assertEquals("refused by the asset library", forbidden.getMessage());
-            assertTrue(forbidden.remediation().contains("cannot reach that library"), forbidden.remediation());
             assertEquals(1, server.recorded().size(), "a 403 is a decision, not a transient failure");
         }
     }
 
     @Test
-    @DisplayName("the daily limit surfaces at once with its reason and Retry-After, not after a futile wait")
+    @DisplayName("a 429 whose Retry-After outlasts the budget surfaces at once, not after a futile wait")
     void dailyLimitFailsFast() throws Exception {
-        Reply limited = new Reply(429, failure(429, "\"data\":{\"reason\":\"asset_daily_limit\"}"),
+        Reply limited = new Reply(429, failure(429, null),
                 Map.of("Retry-After", "3600"));
         try (StubServer server = scripted(limited, limited, limited, limited)) {
             SparkRayClient client = client(server, 3);
@@ -706,7 +564,6 @@ class AssetLibraryTest {
                     () -> client.assets().create(CreateAssetRequest.fromUpload("fil_1")));
 
             Duration elapsed = Duration.ofNanos(System.nanoTime() - started);
-            assertEquals(Optional.of(AssetErrorReason.ASSET_DAILY_LIMIT), daily.assetErrorReason());
             assertEquals(Optional.of(Duration.ofHours(1)), daily.retryAfter());
             assertEquals(1, server.recorded().size(),
                     "a wait that outlasts the whole request budget cannot lead to another attempt");

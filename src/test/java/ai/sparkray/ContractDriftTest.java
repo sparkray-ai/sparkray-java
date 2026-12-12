@@ -1,6 +1,7 @@
 package ai.sparkray;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -73,26 +74,6 @@ class ContractDriftTest {
     }
 
     @Test
-    @DisplayName("UploadContentType matches UploadURLRequest.contentType in the contract")
-    void uploadContentTypesMatch() throws Exception {
-        Set<String> ours = Arrays.stream(UploadContentType.values())
-                .map(UploadContentType::mediaType)
-                .collect(Collectors.toCollection(TreeSet::new));
-
-        assertEquals(enumAfter("    UploadURLRequest:", "contentType:"), ours);
-    }
-
-    @Test
-    @DisplayName("AssetErrorReason matches ErrorEnvelope.data.reason in the contract")
-    void assetErrorReasonsMatch() throws Exception {
-        Set<String> ours = Arrays.stream(AssetErrorReason.values())
-                .map(AssetErrorReason::wireValue)
-                .collect(Collectors.toCollection(TreeSet::new));
-
-        assertEquals(enumAfter("    ErrorEnvelope:", "reason:"), ours);
-    }
-
-    @Test
     @DisplayName("AssetSort matches the sort parameter of listAssets in the contract")
     void assetSortsMatch() throws Exception {
         Set<String> ours = Arrays.stream(AssetSort.values())
@@ -123,9 +104,11 @@ class ContractDriftTest {
     @DisplayName("the asset routes this client calls are all in the pinned contract")
     void assetRoutesExist() throws Exception {
         String contract = Files.readString(PINNED, StandardCharsets.UTF_8);
-        for (String route : new String[] {"  /api/v1/assets:", "  /api/v1/assets/usage:",
-                "  /api/v1/assets/{assetId}:", "  /api/v1/assets/entities:", "  /api/v1/assets/entities/{entityId}:"}) {
+        for (String route : new String[] {"  /api/v1/assets:", "  /api/v1/assets/{assetId}:"}) {
             assertTrue(contract.contains("\n" + route + "\n"), "the contract has no " + route.trim() + " route");
+        }
+        for (String removed : new String[] {"/api/v1/assets/usage", "/api/v1/assets/entities"}) {
+            assertFalse(contract.contains(removed), "the contract still lists " + removed);
         }
     }
 

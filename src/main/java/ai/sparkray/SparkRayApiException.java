@@ -128,26 +128,17 @@ public final class SparkRayApiException extends SparkRayException {
     /**
      * The failure envelope's {@code data.reason}, when the service sent one.
      *
-     * <p>Branch on this, alongside {@link #businessCode()}, rather than on the message. Today the
-     * asset library is what sends reasons, and {@link AssetErrorReason} lists the values in use; any
-     * other string the service sends is carried here unchanged, so keep a default branch and handle
-     * an unknown value like an absent one. {@code code}, the HTTP status and the message are the
-     * same with or without a reason.
+     * <p>Branch on this, alongside {@link #businessCode()}, rather than on the message. The
+     * documented values are {@code ASSET_UNAVAILABLE}, {@code CONFLICT}, {@code INVALID_FILTER},
+     * {@code LIBRARY_FULL}, {@code QUOTE_REQUIRED}, {@code RETRY_IN_BATCH} and
+     * {@code RETRY_UNAVAILABLE}; any other string the service sends is carried here unchanged, so
+     * keep a default branch and handle an unknown value like an absent one. {@code code}, the HTTP
+     * status and the message are the same with or without a reason.
      *
      * @return the raw reason, or empty when the failure carried none
      */
     public Optional<String> reason() {
         return Optional.ofNullable(reason);
-    }
-
-    /**
-     * {@link #reason()} mapped onto the asset library's known reasons.
-     *
-     * @return the known reason, or empty when there is no reason or it is one this release does
-     *         not know (the raw value is still in {@link #reason()})
-     */
-    public Optional<AssetErrorReason> assetErrorReason() {
-        return AssetErrorReason.fromWireValue(reason);
     }
 
     /**
@@ -176,27 +167,24 @@ public final class SparkRayApiException extends SparkRayException {
      * @return one sentence describing the fix
      */
     public String remediation() {
-        // A reason is more specific than the code it rides on: an asset_library_full is a 400, and
-        // the generic advice for a 400 or a 403 would point at the wrong fix.
-        Optional<AssetErrorReason> known = assetErrorReason();
-        if (known.isPresent()) {
-            return switch (known.get()) {
-                case ASSET_LIBRARY_LOCKED -> "The asset library opens after the account owner's first top-up. Top up, "
-                        + "then save again; assets().usage() shows the plans.";
-                case ASSET_LIBRARY_FULL -> "The library's storage or item allowance is used up. Delete assets you no "
-                        + "longer need, or unlock the next plan with a top-up; assets().usage() shows the numbers.";
-                case ASSET_FILE_TOO_LARGE -> "The file is above the plan's per-file limit. Save a smaller file, or "
-                        + "unlock a plan with a higher limit; assets().usage() shows it.";
-                case ASSET_DAILY_LIMIT -> "Today's allowance of new assets is used up; it resets at 00:00 UTC. Wait "
-                        + "for Retry-After, then save again. Deleting assets does not give the allowance back.";
-                case ASSET_STORAGE_FULL -> "Storage is temporarily full across the platform. Retry later.";
-                case ASSET_PERMISSION_DENIED -> "The team role of the member who created this key does not allow "
-                        + "this change. Ask a team owner or admin, or use a key whose creator may make it.";
-                case ASSET_WORKSPACE_FORBIDDEN -> "This key cannot reach that library, for example because its "
-                        + "creator left the team. Use a key created in the workspace that owns the library.";
-                case ASSET_ENTITY_NAME_TAKEN -> "The library already has a character with that name, ignoring case. "
-                        + "Choose another name.";
+        // A reason is more specific than the code it rides on, and the generic advice for its HTTP
+        // status would point at the wrong fix.
+        if (reason != null) {
+            String byReason = switch (reason) {
+                case "LIBRARY_FULL" -> "The asset library is full. Delete assets you no longer need, then save again.";
+                case "ASSET_UNAVAILABLE" -> "The source file is no longer available, so it cannot be used or saved.";
+                case "QUOTE_REQUIRED" -> "expectedCost must be a positive decimal USD amount; send the amount "
+                        + "from a fresh quote, or omit it.";
+                case "RETRY_UNAVAILABLE" -> "This task cannot be retried: it is being verified, its content was "
+                        + "purged, or it was never accepted. Submit a new task instead.";
+                case "RETRY_IN_BATCH" -> "The service does not retry this task on its own. Submit a new task "
+                        + "instead.";
+                case "INVALID_FILTER" -> "A list filter or cursor was rejected. Fix it and send the request again.";
+                default -> null;
             };
+            if (byReason != null) {
+                return byReason;
+            }
         }
         return switch (businessCode) {
             case 40003 -> "The stored bytes, media type or file signature do not match the upload ticket. "

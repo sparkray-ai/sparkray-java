@@ -23,15 +23,13 @@ import java.util.stream.Collectors;
  * @param collectionId only the assets in this folder (a collection of the same library). Folders
  *                     are created in the console; an id outside the key's library is answered with
  *                     HTTP 404
- * @param entityId     only the images of this character (see {@link SparkRayAssets#characters()}); an
- *                     unknown id gives an empty page
  * @param sort         the order; {@code null} leaves the service default, {@link AssetSort#RECENT}
  * @param cursor       the {@link AssetPage#nextCursor()} of the previous page, passed through
  *                     unchanged
  * @param limit        page size; the contract's floor is 1 and its default is 100
  */
 public record AssetFilter(AssetKind kind, List<AssetSource> sources, String search, Boolean favorite,
-                          String collectionId, String entityId, AssetSort sort, String cursor, Integer limit) {
+                          String collectionId, AssetSort sort, String cursor, Integer limit) {
 
     public AssetFilter {
         if (kind == AssetKind.UNKNOWN) {
@@ -44,7 +42,6 @@ public record AssetFilter(AssetKind kind, List<AssetSource> sources, String sear
             throw new IllegalArgumentException("UNKNOWN is this client's fallback, not a source to filter on");
         }
         collectionId = collectionId == null ? null : Internal.requireIdentifier(collectionId, "collectionId");
-        entityId = entityId == null ? null : Internal.requireIdentifier(entityId, "entityId");
         // Only the clearly illegal side is checked. The ceiling (100 today) is the service's number,
         // and a copy of it here would be a constant that expires without saying so.
         if (limit != null && limit < 1) {
@@ -58,7 +55,7 @@ public record AssetFilter(AssetKind kind, List<AssetSource> sources, String sear
      * @return a filter with every field unset
      */
     public static AssetFilter all() {
-        return new AssetFilter(null, null, null, null, null, null, null, null, null);
+        return new AssetFilter(null, null, null, null, null, null, null, null);
     }
 
     /**
@@ -67,7 +64,7 @@ public record AssetFilter(AssetKind kind, List<AssetSource> sources, String sear
      * @throws IllegalArgumentException when {@code value} is {@link AssetKind#UNKNOWN}
      */
     public AssetFilter withKind(AssetKind value) {
-        return new AssetFilter(value, sources, search, favorite, collectionId, entityId, sort, cursor, limit);
+        return new AssetFilter(value, sources, search, favorite, collectionId, sort, cursor, limit);
     }
 
     /**
@@ -78,7 +75,7 @@ public record AssetFilter(AssetKind kind, List<AssetSource> sources, String sear
      */
     public AssetFilter withSources(AssetSource... values) {
         List<AssetSource> list = Arrays.asList(Objects.requireNonNull(values, "values"));
-        return new AssetFilter(kind, list, search, favorite, collectionId, entityId, sort, cursor, limit);
+        return new AssetFilter(kind, list, search, favorite, collectionId, sort, cursor, limit);
     }
 
     /**
@@ -86,7 +83,7 @@ public record AssetFilter(AssetKind kind, List<AssetSource> sources, String sear
      * @return a copy with the name search set
      */
     public AssetFilter withSearch(String value) {
-        return new AssetFilter(kind, sources, value, favorite, collectionId, entityId, sort, cursor, limit);
+        return new AssetFilter(kind, sources, value, favorite, collectionId, sort, cursor, limit);
     }
 
     /**
@@ -95,7 +92,7 @@ public record AssetFilter(AssetKind kind, List<AssetSource> sources, String sear
      * @return a copy with the favorite filter set
      */
     public AssetFilter withFavorite(Boolean value) {
-        return new AssetFilter(kind, sources, search, value, collectionId, entityId, sort, cursor, limit);
+        return new AssetFilter(kind, sources, search, value, collectionId, sort, cursor, limit);
     }
 
     /**
@@ -104,16 +101,7 @@ public record AssetFilter(AssetKind kind, List<AssetSource> sources, String sear
      * @throws IllegalArgumentException when {@code value} is blank or contains a line break
      */
     public AssetFilter withCollectionId(String value) {
-        return new AssetFilter(kind, sources, search, favorite, value, entityId, sort, cursor, limit);
-    }
-
-    /**
-     * @param value the character id
-     * @return a copy with the character set
-     * @throws IllegalArgumentException when {@code value} is blank or contains a line break
-     */
-    public AssetFilter withEntityId(String value) {
-        return new AssetFilter(kind, sources, search, favorite, collectionId, value, sort, cursor, limit);
+        return new AssetFilter(kind, sources, search, favorite, value, sort, cursor, limit);
     }
 
     /**
@@ -121,7 +109,7 @@ public record AssetFilter(AssetKind kind, List<AssetSource> sources, String sear
      * @return a copy with the sort set
      */
     public AssetFilter withSort(AssetSort value) {
-        return new AssetFilter(kind, sources, search, favorite, collectionId, entityId, value, cursor, limit);
+        return new AssetFilter(kind, sources, search, favorite, collectionId, value, cursor, limit);
     }
 
     /**
@@ -131,7 +119,7 @@ public record AssetFilter(AssetKind kind, List<AssetSource> sources, String sear
      * @return a copy pointing at the next page
      */
     public AssetFilter withCursor(String value) {
-        return new AssetFilter(kind, sources, search, favorite, collectionId, entityId, sort, value, limit);
+        return new AssetFilter(kind, sources, search, favorite, collectionId, sort, value, limit);
     }
 
     /**
@@ -140,7 +128,7 @@ public record AssetFilter(AssetKind kind, List<AssetSource> sources, String sear
      * @throws IllegalArgumentException when {@code value} is below 1
      */
     public AssetFilter withLimit(int value) {
-        return new AssetFilter(kind, sources, search, favorite, collectionId, entityId, sort, cursor, value);
+        return new AssetFilter(kind, sources, search, favorite, collectionId, sort, cursor, value);
     }
 
     String toQuery() {
@@ -151,7 +139,6 @@ public record AssetFilter(AssetKind kind, List<AssetSource> sources, String sear
         Internal.appendParameter(query, "q", search);
         Internal.appendParameter(query, "favorite", favorite == null ? null : favorite.toString());
         Internal.appendParameter(query, "collectionId", collectionId);
-        Internal.appendParameter(query, "entityId", entityId);
         Internal.appendParameter(query, "sort", sort == null ? null : sort.wireValue());
         Internal.appendParameter(query, "cursor", cursor);
         Internal.appendParameter(query, "limit", limit == null ? null : limit.toString());

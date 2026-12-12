@@ -603,8 +603,7 @@ public final class SparkRayClient {
      * shared library for a team key.
      *
      * <p>Save files once and reference them as {@code sparkray://a/<id>} in any media field of model
-     * inputs sent with keys of the same workspace, until they are deleted. Characters, the named
-     * image sets arranged in the console, are under {@link SparkRayAssets#characters()}.
+     * inputs sent with keys of the same workspace, until they are deleted.
      *
      * @return this client's asset library namespace; the same instance on every call
      */
@@ -668,15 +667,14 @@ public final class SparkRayClient {
     // ── Account ─────────────────────────────────────────────────────────
 
     /**
-     * Reads the account's balance, held funds and funding sources.
+     * Reads the account's USD balance and the amount held by tasks that have not settled.
      *
-     * <p>Free. Scoped to the account, not to this key: every key on the account spends the same
-     * money.
+     * <p>Free; needs the {@code read_balance} permission. Scoped to the account, not to this key:
+     * every key on the account spends the same money.
      *
      * <p>Useful as a budget indicator and as the thing to alert on. It is <b>not</b> a way to
-     * decide whether one request will be admitted — part of a balance can be grant money fenced to
-     * particular models, and part can be approved credit. {@link #quote} answers that question
-     * exactly, for one exact request, and reserves nothing.
+     * decide whether one request will be admitted: {@link #quote} prices one exact request and
+     * reserves nothing.
      *
      * @return the current balance
      * @throws SparkRayException       when the service rejects the request

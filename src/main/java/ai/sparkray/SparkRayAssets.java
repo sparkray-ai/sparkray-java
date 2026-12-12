@@ -19,18 +19,16 @@ import java.util.UUID;
  * <p>With a team key, what may change follows the current role of the member who created the key:
  * owner and admin can save, rename, favorite and delete anything; developer can save, and rename,
  * favorite or delete what they saved; billing and readonly can only read and use assets.
- * {@link #usage()} reports it in {@link AssetUsage#scope()}.
  *
  * <p>Responses never contain a public or permanent link. {@link Asset#previewUrl()} is a private
  * preview signed for at most 20 minutes, so store {@link Asset#uri()}, never the preview.
  *
  * <p>Every method accepts an asset either as its bare id ({@code ast_...}) or as its
  * {@code sparkray://a/ast_...} reference, and refuses a blank one locally, before any request. A
- * refusal from the service is a {@link SparkRayException} whose {@link SparkRayApiException#reason()}
- * names the asset library's reason when there is one; see {@link AssetErrorReason}.
+ * refusal from the service is a {@link SparkRayApiException}. Reading needs the {@code read_assets}
+ * permission and changing needs {@code manage_assets}; a key without it gets HTTP 403.
  *
- * <p>No call here is billed per request: storage unlocks with the owner's lifetime top-ups, and
- * {@link #usage()} reports the plan.
+ * <p>No call here is billed per request.
  *
  * <p>Instances are immutable and safe to share, like the client that owns them.
  */
@@ -41,20 +39,9 @@ public final class SparkRayAssets {
     private static final int DEFAULT_NAME_MAX_CODE_POINTS = 80;
 
     private final SparkRayClient client;
-    private final SparkRayAssetCharacters characters;
 
     SparkRayAssets(SparkRayClient client) {
         this.client = client;
-        this.characters = new SparkRayAssetCharacters(client);
-    }
-
-    /**
-     * Read-only access to the library's characters.
-     *
-     * @return the character namespace of this library
-     */
-    public SparkRayAssetCharacters characters() {
-        return characters;
     }
 
     /**
@@ -68,14 +55,8 @@ public final class SparkRayAssets {
      * @param request what to save, and from where
      * @return the saved, or already saved, asset
      * @throws NullPointerException    when {@code request} is null
-     * @throws SparkRayException       when the service refuses the save; {@link SparkRayApiException#reason()}
-     *                                 says why for plan limits ({@code asset_library_locked},
-     *                                 {@code asset_library_full}, {@code asset_file_too_large}), the
-     *                                 daily limit ({@code asset_daily_limit}, with
-     *                                 {@code Retry-After}), full platform storage
-     *                                 ({@code asset_storage_full}) and team roles
-     *                                 ({@code asset_permission_denied},
-     *                                 {@code asset_workspace_forbidden})
+     * @throws SparkRayApiException    when the service refuses the save; {@link SparkRayApiException#reason()}
+     *                                 carries the service's machine reason when it sent one
      * @throws SparkRayProtocolException  when the response is not the documented envelope
      * @throws SparkRayTransportException when no usable response is obtained
      */
@@ -87,14 +68,15 @@ public final class SparkRayAssets {
      * Saves a file to the library under a caller-chosen {@code Idempotency-Key}.
      *
      * <p>Pass your own key to replay one save safely after an uncertain response, for example
-     * across a process restart. The service binds the key to the exact request for 24 hours.
+     * across a process restart. The service binds the key to the exact request; a changed request
+     * needs a new key.
      *
      * @param request        what to save, and from where
-     * @param idempotencyKey at most 128 characters; {@code null} generates a fresh one, while a
+     * @param idempotencyKey at most 255 characters; {@code null} generates a fresh one, while a
      *                       blank key is refused rather than silently replaced
      * @return the saved, or already saved, asset
      * @throws NullPointerException     when {@code request} is null
-     * @throws IllegalArgumentException when the key is blank, contains a line break or exceeds 128
+     * @throws IllegalArgumentException when the key is blank, contains a line break or exceeds 255
      *                                  characters
      * @throws SparkRayException        when the service refuses the save; see
      *                                  {@link #create(CreateAssetRequest)}
@@ -134,9 +116,8 @@ public final class SparkRayAssets {
      * @return the matching page
      * @throws NullPointerException    when {@code filter} is null
      * @throws SparkRayException       when the service rejects the request: 400 for a cursor from
-     *                                 another sort, 404 for a folder outside this library, 403 with
-     *                                 {@code asset_workspace_forbidden} for a key that cannot reach
-     *                                 the library
+     *                                 another sort or a filter it does not support, 403 for a key
+     *                                 without the {@code read_assets} permission
      * @throws SparkRayProtocolException  when the response is not the documented envelope
      * @throws SparkRayTransportException when no usable response is obtained
      */
@@ -210,9 +191,8 @@ public final class SparkRayAssets {
      * @throws IllegalArgumentException when {@code assetId} is blank, or when both {@code name} and
      *                                  {@code favorite} are null: the service would answer that with
      *                                  a misleading "invalid name", so it is refused before sending
-     * @throws SparkRayException        with status 404 for an asset this key cannot see, or 403 with
-     *                                  {@code asset_permission_denied} when the team role does not
-     *                                  allow the change
+     * @throws SparkRayException        with status 404 for an asset this key cannot see, or 403 when
+     *                                  the key lacks the {@code manage_assets} permission
      * @throws SparkRayProtocolException   when the response is not the documented envelope
      * @throws SparkRayTransportException  when no usable response is obtained
      */
@@ -234,35 +214,21 @@ public final class SparkRayAssets {
     /**
      * Deletes an asset.
      *
-     * <p>It disappears at once, is removed from every folder and character, and its {@code uri}
-     * stops working in new requests. Deleting an unknown or already deleted asset returns the same
-     * result, so the call is safe to repeat and is retried automatically. Deleting does not give the
-     * day's allowance of new assets back.
+     * <p>It disappears at once and its {@code uri} stops working in new requests. Deleting an
+     * unknown or already deleted asset returns the same result, so the call is safe to repeat and is
+     * retried automatically.
      *
      * @param assetId {@code ast_...} or {@code sparkray://a/ast_...}
      * @return the deletion result
      * @throws IllegalArgumentException when {@code assetId} is blank or an empty reference
-     * @throws SparkRayException        with status 403 and {@code asset_permission_denied} when the
-     *                                  team role does not allow the deletion
+     * @throws SparkRayException        with status 403 when the key lacks the {@code manage_assets}
+     *                                  permission
      * @throws SparkRayProtocolException   when the response is not the documented envelope
      * @throws SparkRayTransportException  when no usable response is obtained
      */
     public AssetDeleted delete(String assetId) {
         return client.call("DELETE", assetPath(assetId), null, Map.of(), true, client.requestTimeout(),
                 AssetDeleted.class);
-    }
-
-    /**
-     * Reads the storage plan, what is stored, the limits and how many assets were saved today.
-     *
-     * @return the allowance behind this key's library, with {@link AssetUsage#scope()} saying which
-     *         library the key reaches and what it may do there
-     * @throws SparkRayException       when the service rejects the request
-     * @throws SparkRayProtocolException  when the response is not the documented envelope
-     * @throws SparkRayTransportException when no usable response is obtained
-     */
-    public AssetUsage usage() {
-        return client.call("GET", "/assets/usage", null, Map.of(), true, client.requestTimeout(), AssetUsage.class);
     }
 
     /**

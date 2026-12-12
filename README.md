@@ -151,7 +151,7 @@ for (Asset asset : assets.listAll(AssetFilter.all().withKind(AssetKind.IMAGE).wi
 | `assets().characters().get(id)` | One character with its images in order |
 
 `AssetFilter` takes `withKind`, `withSources`, `withSearch` (sent as `q`), `withFavorite`,
-`withCollectionId`, `withEntityId`, `withSort`, `withCursor` and `withLimit`.
+`withCollectionId`, `withSort`, `withCursor` and `withLimit`.
 
 - An asset id may be the bare `ast_...` id or the `sparkray://a/...` reference. A blank one is refused
   locally, before any request.
