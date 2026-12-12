@@ -255,7 +255,7 @@ class AccountAndHistoryTest {
                         + "\"data\":" + endpoint[1] + ",\"request_id\":\"req_403\"}");
             })) {
                 SparkRayClient client = server.client();
-                SparkRayException failure = assertThrows(SparkRayException.class, () -> {
+                SparkRayApiException failure = assertThrows(SparkRayApiException.class, () -> {
                     switch (endpoint[0]) {
                         case "/api/v1/chat/credit" -> client.getBalance();
                         case "/api/v1/usage" -> client.getUsage();

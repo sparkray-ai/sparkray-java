@@ -5,7 +5,7 @@ package ai.sparkray;
  * {@code {code,msg,data,request_id}} envelope, or a {@code data} payload that could not be
  * mapped.
  *
- * <p>Distinct from {@link SparkRayException} on purpose. That one means the service said no;
+ * <p>Distinct from {@link SparkRayApiException} on purpose. That one means the service said no;
  * this one means something in between spoke for it, which in practice is a proxy, a captive
  * portal or a misconfigured base URL.
  */

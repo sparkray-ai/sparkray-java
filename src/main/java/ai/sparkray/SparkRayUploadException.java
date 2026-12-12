@@ -3,7 +3,7 @@ package ai.sparkray;
 /**
  * The presigned upload leg failed.
  *
- * <p>Separate from {@link SparkRayException} because object storage answers for itself: there
+ * <p>Separate from {@link SparkRayApiException} because object storage answers for itself: there
  * is no platform envelope, no business code and no {@code request_id} on that hop.
  */
 public final class SparkRayUploadException extends SparkRayException {

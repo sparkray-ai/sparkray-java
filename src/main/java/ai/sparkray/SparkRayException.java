@@ -11,7 +11,7 @@ package ai.sparkray;
  * implicit form is only available when they are nested in the same source file.
  */
 public abstract sealed class SparkRayException extends RuntimeException
-        permits SparkRayException, SparkRayProtocolException, SparkRayTransportException,
+        permits SparkRayApiException, SparkRayProtocolException, SparkRayTransportException,
                 SparkRayWaitTimeoutException, SparkRayUploadException, SparkRayWebhookException {
 
     private static final long serialVersionUID = 1L;

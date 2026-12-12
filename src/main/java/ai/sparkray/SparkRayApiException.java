@@ -14,7 +14,7 @@ import java.util.Set;
  * on status cannot tell "a dependency blinked" from "this model has no usable deployment right
  * now" from "generation failed and your money is already back".
  */
-public final class SparkRayException extends SparkRayException {
+public final class SparkRayApiException extends SparkRayException {
 
     private static final long serialVersionUID = 1L;
 
@@ -62,7 +62,7 @@ public final class SparkRayException extends SparkRayException {
      * @param requestId    envelope {@code request_id}; {@code null} becomes empty
      * @param retryAfter   parsed {@code Retry-After}, or {@code null} when absent
      */
-    public SparkRayException(String message, int httpStatus, int businessCode, String requestId,
+    public SparkRayApiException(String message, int httpStatus, int businessCode, String requestId,
                              Duration retryAfter) {
         this(message, httpStatus, businessCode, requestId, retryAfter, null);
     }
@@ -76,7 +76,7 @@ public final class SparkRayException extends SparkRayException {
      * @param reason       envelope {@code data.reason}, or {@code null} when absent; an empty
      *                     string is treated as absent
      */
-    public SparkRayException(String message, int httpStatus, int businessCode, String requestId,
+    public SparkRayApiException(String message, int httpStatus, int businessCode, String requestId,
                              Duration retryAfter, String reason) {
         super(message);
         this.httpStatus = httpStatus;

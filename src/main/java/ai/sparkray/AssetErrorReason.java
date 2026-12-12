@@ -5,8 +5,8 @@ import java.util.Optional;
 /**
  * Machine-readable reasons the asset library attaches to a failed response as {@code data.reason}.
  *
- * <p>Read the raw value with {@link SparkRayException#reason()}, which carries any string the
- * service sends, unchanged; {@link SparkRayException#assetErrorReason()} maps it onto this enum.
+ * <p>Read the raw value with {@link SparkRayApiException#reason()}, which carries any string the
+ * service sends, unchanged; {@link SparkRayApiException#assetErrorReason()} maps it onto this enum.
  * The service may add reasons later, so treat the set as open: a value that maps to nothing here is
  * best handled like an absent reason, which is why the mapping returns an {@link Optional} instead
  * of a fallback constant.

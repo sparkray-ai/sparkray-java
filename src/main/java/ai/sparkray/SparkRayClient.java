@@ -1080,7 +1080,7 @@ public final class SparkRayClient {
                     // The state set is closed. A value outside it means this client is older
                     // than the server; polling on would only spin until the timeout, so surface
                     // it immediately instead.
-                    throw new SparkRayException(
+                    throw new SparkRayApiException(
                             "task " + id + " reported a state this client release does not recognise", 200, 200, "", null);
                 }
                 if (state.terminal() && !hasPendingAssets(last)) {
@@ -1467,7 +1467,7 @@ public final class SparkRayClient {
                 SparkRayProtocolException failure =
                         new SparkRayProtocolException("the response body was not JSON", status, malformed);
                 if (retryable && attempt < maxRetries
-                        && SparkRayException.RETRYABLE_HTTP_STATUS.contains(status)) {
+                        && SparkRayApiException.RETRYABLE_HTTP_STATUS.contains(status)) {
                     lastFailure = failure;
                     logRetry(method, path, "an unreadable body behind HTTP " + status, attempt);
                     backOff(attempt, retryAfterOf(response), deadline);
@@ -1484,7 +1484,7 @@ public final class SparkRayClient {
             String requestId = envelope.path("request_id").asText("");
             if (status / 100 != 2 || code != 200) {
                 String message = envelope.path("msg").asText("the request failed with HTTP " + status);
-                SparkRayException failure = new SparkRayException(message, status, code, requestId,
+                SparkRayApiException failure = new SparkRayApiException(message, status, code, requestId,
                         retryAfterOf(response), failureReason(envelope.get("data")));
                 if (retryable && attempt < maxRetries && failure.transientFailure()
                         && !outlastsBudget(failure.retryAfter().orElse(null), deadline)) {

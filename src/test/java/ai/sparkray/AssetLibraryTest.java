@@ -296,7 +296,7 @@ class AssetLibraryTest {
                     () -> AssetFilter.all().withSources(AssetSource.UPLOAD, AssetSource.UNKNOWN));
             assertEquals(0, server.recorded().size(), "every refusal above happened before any request");
 
-            SparkRayException missing = assertThrows(SparkRayException.class,
+            SparkRayApiException missing = assertThrows(SparkRayApiException.class,
                     () -> client.assets().list(AssetFilter.all().withCollectionId("col_elsewhere")));
             assertEquals(404, missing.httpStatus());
             assertEquals(404, missing.businessCode());
@@ -385,7 +385,7 @@ class AssetLibraryTest {
         try (StubServer server = scripted(Reply.fail(400, null))) {
             SparkRayClient client = client(server, 3);
 
-            SparkRayException stale = assertThrows(SparkRayException.class,
+            SparkRayApiException stale = assertThrows(SparkRayApiException.class,
                     () -> client.assets().list(AssetFilter.all().withSort(AssetSort.OLDEST).withCursor("name-c2")));
 
             assertEquals(400, stale.httpStatus());
@@ -478,8 +478,8 @@ class AssetLibraryTest {
     @DisplayName("an unknown asset is a 404 thrown as-is and not retried")
     void unknownAssetIsA404() throws Exception {
         try (StubServer server = scripted(Reply.fail(404, null))) {
-            SparkRayException missing =
-                    assertThrows(SparkRayException.class, () -> client(server, 3).assets().get("ast_gone"));
+            SparkRayApiException missing =
+                    assertThrows(SparkRayApiException.class, () -> client(server, 3).assets().get("ast_gone"));
 
             assertEquals(404, missing.httpStatus());
             assertTrue(missing.reason().isEmpty());
@@ -625,8 +625,8 @@ class AssetLibraryTest {
         try (StubServer server = scripted(Reply.fail(404, null))) {
             SparkRayClient client = client(server, 2);
 
-            SparkRayException missing =
-                    assertThrows(SparkRayException.class, () -> client.assets().characters().get("ety_gone"));
+            SparkRayApiException missing =
+                    assertThrows(SparkRayApiException.class, () -> client.assets().characters().get("ety_gone"));
             assertEquals(404, missing.httpStatus());
             assertEquals(404, missing.businessCode());
             assertEquals(1, server.recorded().size(), "a 404 is not retried");
@@ -643,7 +643,7 @@ class AssetLibraryTest {
     // ── reasons ─────────────────────────────────────────────────────────
 
     @Test
-    @DisplayName("data.reason becomes SparkRayException.reason(), unknown values included and non-strings dropped")
+    @DisplayName("data.reason becomes SparkRayApiException.reason(), unknown values included and non-strings dropped")
     void reasonsArePassedThrough() throws Exception {
         try (StubServer server = scripted(
                 Reply.fail(400, "\"data\":{\"reason\":\"asset_library_full\"}"),
@@ -652,9 +652,9 @@ class AssetLibraryTest {
                 Reply.fail(400, "\"data\":{\"reason\":42}"),
                 Reply.fail(400, "\"data\":{\"reason\":\"\"}"))) {
             SparkRayAssets assets = client(server, 0).assets();
-            List<SparkRayException> failures = new ArrayList<>();
+            List<SparkRayApiException> failures = new ArrayList<>();
             for (int i = 0; i < 5; i++) {
-                failures.add(assertThrows(SparkRayException.class,
+                failures.add(assertThrows(SparkRayApiException.class,
                         () -> assets.create(CreateAssetRequest.fromUpload("fil_1"))));
             }
 
@@ -670,7 +670,7 @@ class AssetLibraryTest {
             assertFalse(failures.get(2).describe().contains("reason="));
             assertTrue(failures.get(3).reason().isEmpty(), "a reason that is not a string is no reason");
             assertTrue(failures.get(4).reason().isEmpty(), "an empty reason is no reason");
-            for (SparkRayException failure : failures) {
+            for (SparkRayApiException failure : failures) {
                 assertEquals(400, failure.httpStatus());
                 assertEquals(400, failure.businessCode());
                 assertEquals("req_fail", failure.requestId());
@@ -682,8 +682,8 @@ class AssetLibraryTest {
     @DisplayName("a key that cannot reach the library gets a 403 with its reason, thrown as-is and not retried")
     void forbiddenLibrary() throws Exception {
         try (StubServer server = scripted(Reply.fail(403, "\"data\":{\"reason\":\"asset_workspace_forbidden\"}"))) {
-            SparkRayException forbidden =
-                    assertThrows(SparkRayException.class, () -> client(server, 2).assets().list());
+            SparkRayApiException forbidden =
+                    assertThrows(SparkRayApiException.class, () -> client(server, 2).assets().list());
 
             assertEquals(403, forbidden.httpStatus());
             assertEquals(Optional.of(AssetErrorReason.ASSET_WORKSPACE_FORBIDDEN), forbidden.assetErrorReason());
@@ -702,7 +702,7 @@ class AssetLibraryTest {
             SparkRayClient client = client(server, 3);
             long started = System.nanoTime();
 
-            SparkRayException daily = assertThrows(SparkRayException.class,
+            SparkRayApiException daily = assertThrows(SparkRayApiException.class,
                     () -> client.assets().create(CreateAssetRequest.fromUpload("fil_1")));
 
             Duration elapsed = Duration.ofNanos(System.nanoTime() - started);

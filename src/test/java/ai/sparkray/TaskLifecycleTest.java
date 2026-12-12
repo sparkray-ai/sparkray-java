@@ -123,7 +123,7 @@ class TaskLifecycleTest {
             attempts.incrementAndGet();
             serveUnavailable(exchange);
         })) {
-            SparkRayException failure = assertThrows(SparkRayException.class,
+            SparkRayApiException failure = assertThrows(SparkRayApiException.class,
                     () -> server.client().createTask(request(), null));
 
             assertEquals(1, attempts.get(),
@@ -144,8 +144,8 @@ class TaskLifecycleTest {
     @Test
     @DisplayName("40310 is an unverified email address, not a key or network problem")
     void unverifiedEmail() {
-        SparkRayException unverified = new SparkRayException("x", 403, 40310, "r", null);
-        SparkRayException otherForbidden = new SparkRayException("x", 403, 40399, "r", null);
+        SparkRayApiException unverified = new SparkRayApiException("x", 403, 40310, "r", null);
+        SparkRayApiException otherForbidden = new SparkRayApiException("x", 403, 40399, "r", null);
 
         assertTrue(unverified.remediation().contains("verif"), unverified.remediation());
         assertTrue(unverified.remediation().contains("email"), unverified.remediation());
@@ -157,9 +157,9 @@ class TaskLifecycleTest {
     @Test
     @DisplayName("503 carries three different business codes, and each gets its own advice")
     void businessCodesAreNotTheHttpStatus() {
-        SparkRayException dependency = new SparkRayException("x", 503, 503, "r", null);
-        SparkRayException noDeployment = new SparkRayException("x", 503, 50301, "r", null);
-        SparkRayException refunded = new SparkRayException("x", 503, 50302, "r", null);
+        SparkRayApiException dependency = new SparkRayApiException("x", 503, 503, "r", null);
+        SparkRayApiException noDeployment = new SparkRayApiException("x", 503, 50301, "r", null);
+        SparkRayApiException refunded = new SparkRayApiException("x", 503, 50302, "r", null);
 
         assertTrue(dependency.remediation().contains("Retry-After"));
         assertTrue(noDeployment.remediation().contains("another model"));
@@ -247,7 +247,7 @@ class TaskLifecycleTest {
         try (StubServer server = new StubServer().onData("/api/v1/jobs/recordInfo", """
                 {"taskId":"task_123","model":"m","state":"quarantined","cost":"0","settled":false,
                  "createdAt":"2026-09-20T08:30:00Z"}""")) {
-            SparkRayException failure = assertThrows(SparkRayException.class,
+            SparkRayApiException failure = assertThrows(SparkRayApiException.class,
                     () -> server.client().waitForTerminal("task_123", Duration.ofSeconds(5)));
 
             assertTrue(failure.getMessage().contains("does not recognise"));

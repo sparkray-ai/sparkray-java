@@ -26,7 +26,7 @@ import java.util.UUID;
  *
  * <p>Every method accepts an asset either as its bare id ({@code ast_...}) or as its
  * {@code sparkray://a/ast_...} reference, and refuses a blank one locally, before any request. A
- * refusal from the service is a {@link SparkRayException} whose {@link SparkRayException#reason()}
+ * refusal from the service is a {@link SparkRayException} whose {@link SparkRayApiException#reason()}
  * names the asset library's reason when there is one; see {@link AssetErrorReason}.
  *
  * <p>No call here is billed per request: storage unlocks with the owner's lifetime top-ups, and
@@ -68,7 +68,7 @@ public final class SparkRayAssets {
      * @param request what to save, and from where
      * @return the saved, or already saved, asset
      * @throws NullPointerException    when {@code request} is null
-     * @throws SparkRayException       when the service refuses the save; {@link SparkRayException#reason()}
+     * @throws SparkRayException       when the service refuses the save; {@link SparkRayApiException#reason()}
      *                                 says why for plan limits ({@code asset_library_locked},
      *                                 {@code asset_library_full}, {@code asset_file_too_large}), the
      *                                 daily limit ({@code asset_daily_limit}, with
