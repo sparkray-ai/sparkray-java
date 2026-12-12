@@ -21,9 +21,9 @@ public final class SparkRayWebhookException extends SparkRayException {
         MISSING_HEADER,
         /** The timestamp header was not a Unix timestamp. */
         MALFORMED_TIMESTAMP,
-        /** The body was not the JSON shape the declared payload version promises. */
+        /** The body was not a JSON object. */
         MALFORMED_BODY,
-        /** The payload version header named a version this release does not implement. */
+        /** Not raised by this release; kept so existing switches keep compiling. */
         UNSUPPORTED_PAYLOAD_VERSION,
         /** The signature did not match. The delivery did not come from SparkRay. */
         SIGNATURE_MISMATCH,

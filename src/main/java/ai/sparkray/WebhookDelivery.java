@@ -6,38 +6,45 @@ import java.util.Optional;
 /**
  * A verified webhook delivery.
  *
- * <p>Scheme-independent on purpose: it describes what arrived, not how it was authenticated.
+ * <p>Events are {@code task.succeeded}, {@code task.failed} (which covers failed, expired and
+ * canceled: read the state) and {@code webhook.test}. A delivery is a hint: re-read
+ * {@link SparkRayClient#getTask(String)} for the authoritative record. Re-delivering a
+ * notification never re-runs or re-bills a task.
  *
- * @param taskId         the task the delivery concerns, taken from the field the declared
- *                       payload version puts it in
- * @param payloadVersion 1 or 2
- * @param taskRecord     the task record, present for payload version 2, whose body is the same
- *                       envelope and record that {@link SparkRayClient#getTask} returns
- * @param body           the parsed body, for version 1 payloads and for any field this release
- *                       does not map
+ * @param event      the body's {@code event}, or {@code null} when absent
+ * @param deliveryId the {@code X-SparkRay-Delivery} header, or {@code null} when absent
+ * @param taskId     the task the event concerns, or {@code null} for {@code webhook.test}
+ * @param taskRecord the task fields of a task event, read with the same names as a task record;
+ *                   {@code null} for {@code webhook.test}
+ * @param body       the parsed body, for any field this release does not map
  */
-public record WebhookDelivery(String taskId, int payloadVersion, TaskRecord taskRecord, JsonNode body) {
+public record WebhookDelivery(String event, String deliveryId, String taskId, TaskRecord taskRecord, JsonNode body) {
 
     /**
-     * The task record, present only for payload version 2.
+     * The task fields of a task event.
      *
-     * @return the mapped record, or empty for a payload version 1 delivery
+     * @return the event's task fields, or empty for {@code webhook.test}
      */
     public Optional<TaskRecord> task() {
         return Optional.ofNullable(taskRecord);
     }
 
     /**
-     * The delivery identifier to deduplicate on.
+     * The delivery identifier to deduplicate on. Deliveries may be retried, so receivers must be
+     * idempotent.
      *
-     * <p>Deliveries are retried, so receivers must be idempotent. For version 2 the stable ID is
-     * the envelope's {@code request_id}; version 1 carries none, and the task ID plus terminal
-     * state is the best available substitute.
-     *
-     * @return the stable delivery identifier, present for payload version 2
+     * @return the {@code X-SparkRay-Delivery} value, or empty when the header was absent
      */
-    public Optional<String> deliveryId() {
-        JsonNode requestId = body.get("request_id");
-        return requestId != null && requestId.isTextual() ? Optional.of(requestId.asText()) : Optional.empty();
+    public Optional<String> delivery() {
+        return Optional.ofNullable(deliveryId);
+    }
+
+    /**
+     * Whether this is the {@code webhook.test} event sent to check an endpoint.
+     *
+     * @return true for {@code webhook.test}
+     */
+    public boolean test() {
+        return "webhook.test".equals(event);
     }
 }
