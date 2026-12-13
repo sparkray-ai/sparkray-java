@@ -3,6 +3,7 @@ package ai.sparkray;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -16,7 +17,6 @@ import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -26,7 +26,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 /**
- * The asset library and its characters: what goes on the wire for every method and parameter, and
+ * The asset library: what goes on the wire for every method and parameter, and
  * the negative case next to each one - the value that must not be sent, the request that must not
  * leave the process, the failure that must not be retried.
  */
@@ -40,31 +40,28 @@ class AssetLibraryTest {
         return asset(id, "Hero portrait", false);
     }
 
+    // The contract's Asset: id, uri, url, name, kind, contentType, bytes, source, sourceId, favorite,
+    // tags, model and createdAt are required; the signed URL arrives as url / urlExpiresAt.
     private static String asset(String id, String name, boolean favorite) {
         return """
-                {"id":"%1$s","uri":"sparkray://a/%1$s","name":"%2$s","kind":"image","contentType":"image/png",
-                 "bytes":1843201,"width":1536,"height":1024,"source":"task_output","sourceId":"job_1",
-                 "createdAt":"2026-10-11T08:20:11Z","updatedAt":"2026-10-11T08:20:11Z",
-                 "previewUrl":"https://preview.example.test/private","previewUrlExpiresAt":"2026-10-11T08:40:11Z",
-                 "favorite":%3$s,"model":"publisher/model-5.0/text-to-image","modelName":"Model 5.0"}"""
+                {"id":"%1$s","uri":"sparkray://a/%1$s","url":"https://preview.example.test/private",
+                 "urlExpiresAt":"2026-10-11T08:40:11Z","name":"%2$s","kind":"image","contentType":"image/png",
+                 "bytes":1843201,"width":1536,"height":1024,"source":"task_output","sourceId":"sr_1",
+                 "favorite":%3$s,"tags":["hero","final"],"model":"publisher/model-5.0/text-to-image",
+                 "workspaceId":"ws_1","canRename":true,"canDelete":true,"createdAt":"2026-10-11T08:20:11Z"}"""
                 .formatted(id, name, favorite);
     }
 
-    private static String page(String nextCursor, String... ids) {
+    // The contract's AssetList: every match in one response, nextCursor always null.
+    private static String page(String... ids) {
         List<String> items = new ArrayList<>();
         for (String id : ids) {
             items.add(asset(id));
         }
-        return "{\"items\":[" + String.join(",", items) + "]"
-                + (nextCursor == null ? "" : ",\"nextCursor\":\"" + nextCursor + "\"") + "}";
-    }
-
-    private static String character(String id) {
-        return """
-                {"id":"%s","kind":"character","name":"Mia","note":"","coverAssetId":"ast_front",
-                 "cover":%s,"assets":[%s,%s],"count":2,
-                 "createdAt":"2026-10-12T08:00:00Z","updatedAt":"2026-10-12T08:00:00Z"}"""
-                .formatted(id, asset("ast_front"), asset("ast_front"), asset("ast_side"));
+        return "{\"items\":[" + String.join(",", items) + "],"
+                + "\"usage\":{\"count\":" + ids.length + ",\"bytes\":" + (1843201L * ids.length) + "},"
+                + "\"limits\":{\"maxCount\":1000,\"maxBytes\":1073741824,\"maxFileBytes\":104857600,"
+                + "\"nameMaxChars\":120},\"nextCursor\":null}";
     }
 
     private static String failure(int status, String extra) {
@@ -120,6 +117,20 @@ class AssetLibraryTest {
         return values;
     }
 
+    // Every name=value pair in order, decoded, so repeated parameters (model, tag) stay visible.
+    private static List<String> queryPairs(StubServer.Recorded request) {
+        List<String> pairs = new ArrayList<>();
+        String path = request.path();
+        int at = path.indexOf('?');
+        if (at < 0) {
+            return pairs;
+        }
+        for (String pair : path.substring(at + 1).split("&")) {
+            pairs.add(java.net.URLDecoder.decode(pair, java.nio.charset.StandardCharsets.UTF_8));
+        }
+        return pairs;
+    }
+
     private static String pathOnly(StubServer.Recorded request) {
         int at = request.path().indexOf('?');
         return at < 0 ? request.path() : request.path().substring(0, at);
@@ -133,19 +144,21 @@ class AssetLibraryTest {
         try (StubServer server = scripted(Reply.ok(asset("ast_hero")), Reply.ok(asset("ast_hero")))) {
             SparkRayAssets assets = server.client().assets();
 
-            Asset saved = assets.create(CreateAssetRequest.fromTaskOutput("job_1", 0));
-            assets.create(CreateAssetRequest.fromTaskOutput("job_1", 0));
+            Asset saved = assets.create(CreateAssetRequest.fromTaskOutput("sr_1"));
+            assets.create(CreateAssetRequest.fromTaskOutput("sr_1"));
 
             assertEquals("sparkray://a/ast_hero", saved.uri());
             assertEquals(AssetKind.IMAGE, saved.kind());
             assertEquals(AssetSource.TASK_OUTPUT, saved.source());
+            assertEquals(List.of("hero", "final"), saved.tags());
+            assertFalse(saved.existing(), "existing is only sent when the source was already saved");
             StubServer.Recorded first = server.recorded().get(0);
             assertEquals("POST", first.method());
             assertEquals("/api/v1/assets", first.path());
             JsonNode body = MAPPER.readTree(first.body());
             assertEquals("task_output", body.get("source").asText());
-            assertEquals("job_1", body.get("taskId").asText());
-            assertEquals(0, body.get("index").asInt());
+            assertEquals("sr_1", body.get("taskId").asText());
+            assertEquals(2, body.size(), "the contract refuses unknown body fields, so only source and taskId go out");
             assertFalse(body.has("key"), "unset fields are absent, not null");
             assertFalse(body.has("name"));
 
@@ -163,18 +176,19 @@ class AssetLibraryTest {
         try (StubServer server = scripted(Reply.ok(asset("ast_still")))) {
             SparkRayAssets assets = server.client().assets();
 
-            assets.create(CreateAssetRequest.fromUrl("https://cdn.example.test/still.png").withName("Still"),
-                    "save-still-1");
+            assets.create(CreateAssetRequest.fromTaskOutput("sr_1", "out-1").withName("Still"), "save-still-1");
             assertEquals("save-still-1", server.first("/assets").header("Idempotency-Key"));
             JsonNode body = MAPPER.readTree(server.first("/assets").body());
-            assertEquals("url", body.get("source").asText());
-            assertEquals("https://cdn.example.test/still.png", body.get("url").asText());
+            assertEquals("task_output", body.get("source").asText());
+            assertEquals("sr_1", body.get("taskId").asText());
+            assertEquals("out-1", body.get("key").asText());
             assertEquals("Still", body.get("name").asText());
 
             CreateAssetRequest upload = CreateAssetRequest.fromUpload("fil_1");
             assertThrows(IllegalArgumentException.class, () -> assets.create(upload, "   "),
                     "a blank key is a mistake to report, not one to paper over with a generated key");
-            assertThrows(IllegalArgumentException.class, () -> assets.create(upload, "k".repeat(129)));
+            assertThrows(IllegalArgumentException.class, () -> assets.create(upload, "k".repeat(256)),
+                    "Idempotency-Key is at most 255 characters");
             assertThrows(IllegalArgumentException.class, () -> assets.create(upload, "a\r\nb"));
             assertEquals(1, server.count("/assets"), "none of the refused keys reached the service");
         }
@@ -198,102 +212,95 @@ class AssetLibraryTest {
     @Test
     @DisplayName("each factory fills only its own source's fields, and an incomplete source is refused locally")
     void createRequestShapes() throws Exception {
-        assertEquals("{\"source\":\"task_output\",\"taskId\":\"job_1\",\"key\":\"out-0\"}",
-                MAPPER.writeValueAsString(CreateAssetRequest.fromTaskOutput(" job_1 ", "out-0")));
+        assertEquals("{\"source\":\"task_output\",\"taskId\":\"sr_1\",\"key\":\"out-0\"}",
+                MAPPER.writeValueAsString(CreateAssetRequest.fromTaskOutput(" sr_1 ", "out-0")));
+        assertEquals("{\"source\":\"task_output\",\"taskId\":\"sr_1\"}",
+                MAPPER.writeValueAsString(CreateAssetRequest.fromTaskOutput("sr_1")));
         assertEquals("{\"source\":\"upload\",\"fileId\":\"fil_1\",\"name\":\"Voice\"}",
                 MAPPER.writeValueAsString(CreateAssetRequest.fromUpload("fil_1").withName("Voice")));
 
-        assertThrows(IllegalArgumentException.class, () -> CreateAssetRequest.fromTaskOutput(" ", 0));
-        assertThrows(IllegalArgumentException.class, () -> CreateAssetRequest.fromTaskOutput("job_1", -1));
-        assertThrows(IllegalArgumentException.class, () -> CreateAssetRequest.fromTaskOutput("job_1", "  "));
+        assertThrows(IllegalArgumentException.class, () -> CreateAssetRequest.fromTaskOutput(" "));
+        assertThrows(IllegalArgumentException.class, () -> CreateAssetRequest.fromTaskOutput("sr_1", "  "));
         assertThrows(IllegalArgumentException.class, () -> CreateAssetRequest.fromUpload(""));
-        assertThrows(IllegalArgumentException.class, () -> CreateAssetRequest.fromUrl(null));
         assertThrows(IllegalArgumentException.class,
-                () -> new CreateAssetRequest(AssetSource.UPLOAD, "job_1", null, null, null, null, null),
+                () -> new CreateAssetRequest(AssetSource.UPLOAD, "sr_1", null, null, null),
                 "an upload save without a fileId cannot be what the caller meant");
         assertThrows(IllegalArgumentException.class,
-                () -> new CreateAssetRequest(AssetSource.UNKNOWN, null, null, null, "fil_1", null, null));
+                () -> new CreateAssetRequest(AssetSource.UNKNOWN, null, null, "fil_1", null));
     }
 
     // ── list and listAll ────────────────────────────────────────────────
 
     @Test
-    @DisplayName("list encodes every filter, joins several sources with commas, and sends nothing when unset")
+    @DisplayName("list encodes every filter, repeats model and tag, and sends nothing when unset")
     void listEncodesEveryFilter() throws Exception {
-        try (StubServer server = scripted(Reply.ok(page("c2", "ast_hero")), Reply.ok(page(null)))) {
+        try (StubServer server = scripted(Reply.ok(page("ast_hero")), Reply.ok(page()))) {
             SparkRayAssets assets = server.client().assets();
 
             AssetPage first = assets.list(AssetFilter.all()
                     .withKind(AssetKind.IMAGE)
-                    .withSources(AssetSource.TASK_OUTPUT, AssetSource.URL)
+                    .withSource(AssetSource.TASK_OUTPUT)
                     .withSearch("hero portrait")
                     .withFavorite(true)
-                    .withCollectionId(" col_moodboard ")
-                    .withSort(AssetSort.NAME)
-                    .withCursor("c1")
-                    .withLimit(20));
-            AssetPage last = assets.list();
+                    .withModels("publisher/model-5.0/text-to-image", " publisher/model-6.0/text-to-image ")
+                    .withTags("hero", "final")
+                    .withSort(AssetSort.NAME));
+            AssetPage empty = assets.list();
 
-            assertTrue(first.hasMore());
-            assertEquals("c2", first.nextCursor());
+            assertFalse(first.hasMore(), "the listing is not paginated");
+            assertNull(first.nextCursor());
             assertEquals("ast_hero", first.items().get(0).id());
-            assertFalse(last.hasMore());
-            assertTrue(last.items().isEmpty());
+            assertEquals("https://preview.example.test/private", first.items().get(0).preview().orElseThrow());
+            assertTrue(empty.items().isEmpty());
 
             StubServer.Recorded sent = server.recorded().get(0);
             assertEquals("GET", sent.method());
             assertEquals("/api/v1/assets", pathOnly(sent));
-            Map<String, String> query = query(sent);
-            assertEquals("image", query.get("kind"));
-            assertEquals("task_output,url", query.get("source"));
-            assertEquals("hero portrait", query.get("q"));
-            assertEquals("true", query.get("favorite"));
-            assertEquals("col_moodboard", query.get("collectionId"), "ids are trimmed before they are sent");
-            assertEquals("name", query.get("sort"));
-            assertEquals("c1", query.get("cursor"));
-            assertEquals("20", query.get("limit"));
+            assertEquals(List.of("kind=image", "source=task_output", "q=hero portrait", "favorite=true",
+                    "model=publisher/model-5.0/text-to-image", "model=publisher/model-6.0/text-to-image",
+                    "tag=hero", "tag=final", "sort=name"), queryPairs(sent),
+                    "model and tag are repeated, one value each, and values are trimmed before they are sent");
             assertEquals("/api/v1/assets", server.recorded().get(1).path(), "no filters means no query string");
         }
     }
 
     @Test
-    @DisplayName("favorite=false is a filter of its own and is sent; a null favorite is left out")
+    @DisplayName("favorite=false is a filter of its own and is sent; null and empty filters are left out")
     void favoriteFalseIsSent() throws Exception {
-        try (StubServer server = scripted(Reply.ok(page(null)), Reply.ok(page(null)), Reply.ok(page(null)))) {
+        try (StubServer server = scripted(Reply.ok(page()), Reply.ok(page()), Reply.ok(page()))) {
             SparkRayAssets assets = server.client().assets();
 
             assets.list(AssetFilter.all().withFavorite(false).withSort(AssetSort.SIZE));
             assets.list(AssetFilter.all().withFavorite(true).withFavorite(null));
-            assets.list(AssetFilter.all().withSources());
+            assets.list(AssetFilter.all().withSource(AssetSource.UPLOAD).withSource(null).withModels().withTags());
 
             Map<String, String> notFavorites = query(server.recorded().get(0));
             assertEquals("false", notFavorites.get("favorite"),
                     "dropping false would turn 'only the non-favorites' into 'everything'");
             assertEquals("size", notFavorites.get("sort"));
-            assertFalse(notFavorites.containsKey("collectionId"));
+            assertFalse(notFavorites.containsKey("cursor"), "the listing has no cursor");
+            assertFalse(notFavorites.containsKey("limit"), "the listing has no page size");
             assertEquals("/api/v1/assets", server.recorded().get(1).path(), "a cleared favorite is not sent");
-            assertEquals("/api/v1/assets", server.recorded().get(2).path(), "an empty source list is not sent");
+            assertEquals("/api/v1/assets", server.recorded().get(2).path(),
+                    "a cleared source and empty model and tag lists are not sent");
         }
     }
 
     @Test
-    @DisplayName("a blank folder id never leaves, and an unknown folder's 404 is thrown as-is")
-    void blankFilterIdsAndUnknownFolder() throws Exception {
+    @DisplayName("blank filter values and UNKNOWN never leave the process, and a 404 is thrown as-is")
+    void invalidFiltersAreRefusedLocally() throws Exception {
         try (StubServer server = scripted(Reply.fail(404, null))) {
             SparkRayClient client = client(server, 2);
 
-            assertThrows(IllegalArgumentException.class,
-                    () -> client.assets().list(AssetFilter.all().withCollectionId("  ")));
-            assertThrows(IllegalArgumentException.class,
-                    () -> client.assets().list(AssetFilter.all().withCollectionId("col\nx")));
-            assertThrows(IllegalArgumentException.class, () -> AssetFilter.all().withLimit(0));
+            assertThrows(IllegalArgumentException.class, () -> AssetFilter.all().withModels("  "));
+            assertThrows(IllegalArgumentException.class, () -> AssetFilter.all().withModels("a", null));
+            assertThrows(IllegalArgumentException.class, () -> AssetFilter.all().withTags("tag\nx"));
             assertThrows(IllegalArgumentException.class, () -> AssetFilter.all().withKind(AssetKind.UNKNOWN));
-            assertThrows(IllegalArgumentException.class,
-                    () -> AssetFilter.all().withSources(AssetSource.UPLOAD, AssetSource.UNKNOWN));
+            assertThrows(IllegalArgumentException.class, () -> AssetFilter.all().withSource(AssetSource.UNKNOWN));
             assertEquals(0, server.recorded().size(), "every refusal above happened before any request");
 
             SparkRayApiException missing = assertThrows(SparkRayApiException.class,
-                    () -> client.assets().list(AssetFilter.all().withCollectionId("col_elsewhere")));
+                    () -> client.assets().list(AssetFilter.all().withSource(AssetSource.UPLOAD)));
             assertEquals(404, missing.httpStatus());
             assertEquals(404, missing.businessCode());
             assertEquals("req_fail", missing.requestId());
@@ -304,7 +311,7 @@ class AssetLibraryTest {
     @Test
     @DisplayName("an unknown sort is refused locally, and a known one resolves whatever its case")
     void sortIsValidatedLocally() throws Exception {
-        try (StubServer server = scripted(Reply.ok(page(null)))) {
+        try (StubServer server = scripted(Reply.ok(page()))) {
             SparkRayAssets assets = server.client().assets();
 
             assertThrows(IllegalArgumentException.class,
@@ -319,83 +326,44 @@ class AssetLibraryTest {
     }
 
     @Test
-    @DisplayName("listAll follows nextCursor to the last page and repeats every filter and the sort on each")
-    void listAllKeepsTheFilterAndSort() throws Exception {
-        try (StubServer server = scripted(
-                Reply.ok(page("c2", "ast_1", "ast_2")),
-                Reply.ok(page("c3", "ast_3")),
-                Reply.ok(page(null, "ast_4")))) {
+    @DisplayName("listAll makes one request with the filter and returns every match")
+    void listAllIsOneRequest() throws Exception {
+        try (StubServer server = scripted(Reply.ok(page("ast_1", "ast_2", "ast_3")))) {
             AssetFilter filter = AssetFilter.all()
-                    .withKind(AssetKind.VIDEO).withFavorite(true).withSort(AssetSort.NAME).withLimit(2);
+                    .withKind(AssetKind.VIDEO).withFavorite(true).withSort(AssetSort.NAME);
 
             List<String> ids = new ArrayList<>();
             for (Asset item : server.client().assets().listAll(filter)) {
                 ids.add(item.id());
             }
 
-            assertEquals(List.of("ast_1", "ast_2", "ast_3", "ast_4"), ids);
-            List<String> cursors = new ArrayList<>();
-            for (StubServer.Recorded call : server.recorded()) {
-                Map<String, String> query = query(call);
-                cursors.add(query.get("cursor"));
-                assertEquals("video", query.get("kind"), call.path());
-                assertEquals("true", query.get("favorite"), call.path());
-                assertEquals("name", query.get("sort"),
-                        "a cursor only works with the sort it came from, so every page must repeat it");
-                assertEquals("2", query.get("limit"), call.path());
-            }
-            assertEquals(java.util.Arrays.asList(null, "c2", "c3"), cursors);
+            assertEquals(List.of("ast_1", "ast_2", "ast_3"), ids);
+            assertEquals(1, server.recorded().size(), "the listing is not paginated, so there is nothing to follow");
+            assertEquals(List.of("kind=video", "favorite=true", "sort=name"), queryPairs(server.first("/assets")),
+                    "no cursor and no limit: the contract defines neither for this route");
         }
     }
 
     @Test
-    @DisplayName("listAll fetches nothing more once the caller stops, and refuses a cursor that repeats")
-    void listAllStopsAndRefusesALoop() throws Exception {
-        try (StubServer server = scripted(Reply.ok(page("c2", "ast_1", "ast_2")))) {
-            for (Asset item : server.client().assets().listAll()) {
-                assertEquals("ast_1", item.id());
-                break;
-            }
-            assertEquals(1, server.recorded().size(), "breaking out must not fetch the next page");
-        }
-
-        try (StubServer server = scripted(Reply.ok(page("same", "ast_1")), Reply.ok(page("same", "ast_2")))) {
-            List<String> seen = new ArrayList<>();
-            Iterator<Asset> walk = server.client().assets().listAll().iterator();
-            SparkRayProtocolException loop = assertThrows(SparkRayProtocolException.class, () -> {
-                while (walk.hasNext()) {
-                    seen.add(walk.next().id());
-                }
-            });
-
-            assertTrue(loop.getMessage().contains("asset listing returned a cursor it had already returned"),
-                    loop.getMessage());
-            assertEquals(List.of("ast_1", "ast_2"), seen, "the items on the repeating page are still handed out");
-            assertEquals(2, server.recorded().size(), "the repeated cursor itself is never requested");
-        }
-    }
-
-    @Test
-    @DisplayName("a cursor sent with another sort is a 400 thrown as-is and never retried")
-    void cursorFromAnotherSortIsNotRetried() throws Exception {
-        try (StubServer server = scripted(Reply.fail(400, null))) {
+    @DisplayName("a rejected filter is a 400 INVALID_FILTER thrown as-is and never retried")
+    void invalidFilterIsNotRetried() throws Exception {
+        try (StubServer server = scripted(Reply.fail(400, "\"data\":{\"reason\":\"INVALID_FILTER\"}"))) {
             SparkRayClient client = client(server, 3);
 
-            SparkRayApiException stale = assertThrows(SparkRayApiException.class,
-                    () -> client.assets().list(AssetFilter.all().withSort(AssetSort.OLDEST).withCursor("name-c2")));
+            SparkRayApiException rejected = assertThrows(SparkRayApiException.class,
+                    () -> client.assets().list(AssetFilter.all().withTags("x".repeat(49))));
 
-            assertEquals(400, stale.httpStatus());
-            assertEquals(400, stale.businessCode());
-            assertEquals("req_fail", stale.requestId());
-            assertFalse(stale.transientFailure());
-            assertEquals(1, server.recorded().size(), "resending a rejected cursor cannot succeed");
-            Map<String, String> sent = query(server.first("/assets"));
-            assertEquals("oldest", sent.get("sort"));
-            assertEquals("name-c2", sent.get("cursor"), "the cursor is passed through unchanged");
+            assertEquals(400, rejected.httpStatus());
+            assertEquals(400, rejected.businessCode());
+            assertEquals(Optional.of("INVALID_FILTER"), rejected.reason());
+            assertEquals(SparkRayErrorKind.INVALID_REQUEST, rejected.kind());
+            assertEquals("req_fail", rejected.requestId());
+            assertFalse(rejected.transientFailure());
+            assertEquals(1, server.recorded().size(), "resending a rejected filter cannot succeed");
         }
     }
 
-    // ── get, update, delete, usage ──────────────────────────────────────
+    // ── get, update, delete ─────────────────────────────────────────────
 
     @Test
     @DisplayName("get, update and delete address one asset by its bare id or by its sparkray://a/ reference")
@@ -487,15 +455,20 @@ class AssetLibraryTest {
     @DisplayName("a kind or source added after this release parses as UNKNOWN, and new fields are ignored")
     void unknownValuesParse() throws Exception {
         Asset future = MAPPER.readValue("""
-                {"id":"ast_doc","uri":"sparkray://a/ast_doc","name":"Brief","kind":"document",
+                {"id":"ast_doc","uri":"sparkray://a/ast_doc","url":"","name":"Brief","kind":"document",
                  "contentType":"application/pdf","bytes":10,"source":"import","sourceId":"x",
-                 "createdAt":"2026-10-12T08:00:00Z","updatedAt":"2026-10-12T08:00:00Z","previewUrl":"",
-                 "favorite":false,"model":"","modelName":"","someFieldAddedNextYear":true}""", Asset.class);
+                 "favorite":false,"tags":[],"model":"","createdAt":"2026-10-12T08:00:00Z",
+                 "existing":true,"someFieldAddedNextYear":true}""", Asset.class);
 
         assertEquals(AssetKind.UNKNOWN, future.kind());
         assertEquals(AssetSource.UNKNOWN, future.source());
-        assertTrue(future.preview().isEmpty(), "an empty preview means signing failed, not a link");
+        assertTrue(future.preview().isEmpty(), "an empty url means signing failed, not a link");
         assertTrue(future.generatedBy().isEmpty(), "an empty model means the asset was not generated");
+        assertTrue(future.tags().isEmpty());
+        assertTrue(future.existing());
+
+        Asset noTags = MAPPER.readValue("{\"id\":\"ast_x\",\"uri\":\"sparkray://a/ast_x\"}", Asset.class);
+        assertTrue(noTags.tags().isEmpty(), "an absent tag list reads as empty, not null");
     }
 
     // ── reasons ─────────────────────────────────────────────────────────
@@ -636,16 +609,16 @@ class AssetLibraryTest {
             assertEquals("Opening shot", MAPPER.readTree(server.first("/api/v1/assets").body()).get("name").asText());
         }
 
-        // 79 letters, then an emoji that takes two chars, then more: the default name is cut to 80
-        // code points, so it ends on the whole emoji rather than on half of it.
+        // 119 letters, then an emoji that takes two chars, then more: the default name is cut to
+        // the contract's 120 code points, so it ends on the whole emoji rather than on half of it.
         String emoji = "\uD83D\uDE00";
-        Path longName = Files.write(directory.resolve("a".repeat(79) + emoji + "tail.png"), new byte[] {1, 2, 3, 4});
+        Path longName = Files.write(directory.resolve("a".repeat(119) + emoji + "tail.png"), new byte[] {1, 2, 3, 4});
         try (StubServer server = uploadAndSave(Reply.ok(asset("ast_long")))) {
             server.client().assets().uploadFile(longName);
 
             String name = MAPPER.readTree(server.first("/api/v1/assets").body()).get("name").asText();
-            assertEquals("a".repeat(79) + emoji, name);
-            assertEquals(80, name.codePointCount(0, name.length()));
+            assertEquals("a".repeat(119) + emoji, name);
+            assertEquals(120, name.codePointCount(0, name.length()));
         }
 
         try (StubServer server = new StubServer()) {

@@ -32,6 +32,13 @@
   HMAC-SHA256 over `"<timestamp>.<raw body>"`, `X-SparkRay-Previous-Signature`, 300 s tolerance.
   `WebhookDelivery` carries the event, delivery ID and task fields.
 - `contracts/openapi.yaml` is the canonical v2 contract. The live contract comparison is opt-in.
+- `AssetFilter` sends the contract's list parameters: `kind`, one `source`, `q`, `favorite`,
+  repeatable `model` (`withModels`) and `tag` (`withTags`), and `sort`. The asset listing is not
+  paginated: `list` returns every match in one response and `listAll` is a thin convenience over it.
+- `Asset` reads the signed URL from the contract's `url` / `urlExpiresAt` (still exposed as
+  `previewUrl()` / `preview()`), and gains `tags()` and `existing()`.
+- `CreateAssetRequest` sends only `source`, `taskId`, `key`, `fileId` and `name`;
+  `fromTaskOutput(taskId)` saves a task's only output. Default asset names are cut to 120 characters.
 
 ### Removed
 - `quoteId`, `estimatedCost`, `maxCharge`, `expiresAt` on quotes; `TaskQuote.expired`;
@@ -43,6 +50,10 @@
   `AssetErrorReason`; the funding breakdown on `Balance` (`FundingOverview`, `FundingGrant`,
   `CreditFacility`).
 - `AcceptedTask.deadlineAt` (not sent by the API).
+- `AssetSource.URL` and `CreateAssetRequest.fromUrl` (the contract accepts only `task_output` and
+  `upload`), and `CreateAssetRequest.fromTaskOutput(taskId, index)` (the contract has no `index`).
+- `AssetFilter.withSources`, `withCollectionId`, `withCursor` and `withLimit` (not parameters of the
+  asset listing); `Asset.updatedAt` and `Asset.modelName` (not sent by the API).
 
 ### Fixed
 - `SparkRayApiException.java` declared a class extending itself, so 0.1.0 sources could not compile.

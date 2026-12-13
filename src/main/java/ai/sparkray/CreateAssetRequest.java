@@ -8,31 +8,26 @@ import java.util.Objects;
  * the canonical constructor; each factory fills exactly the fields its source needs.
  *
  * <ul>
- *   <li>{@link #fromTaskOutput(String, int)} or {@link #fromTaskOutput(String, String)}: one output
- *       of one of your own successful tasks (with a team key, one of the team's), picked by its
- *       zero-based position in {@link TaskRecord#assets()} or by its {@link TaskAsset#key()}.</li>
+ *   <li>{@link #fromTaskOutput(String)} or {@link #fromTaskOutput(String, String)}: one output of
+ *       one of your own successful tasks. Name the output by its {@link TaskAsset#key()}; the key
+ *       may be left out only when the task has a single output.</li>
  *   <li>{@link #fromUpload(String)}: a committed upload, as {@code fil_...} or
  *       {@code sparkray://f/fil_...}.</li>
- *   <li>{@link #fromUrl(String)}: a public {@code http} or {@code https} address on port 80 or 443,
- *       without credentials. The service downloads it once and reads the type from the file
- *       itself.</li>
  * </ul>
  *
- * <p>Saving the same source again returns the asset you already have and uses no extra space.
+ * <p>The service accepts no other source and refuses unknown body fields with HTTP 400, which is
+ * why there is no field here beyond the ones the API contract lists. Saving the same source again
+ * returns the asset you already have, with {@link Asset#existing()} set.
  *
  * @param source the source kind, never {@link AssetSource#UNKNOWN}
  * @param taskId for {@link AssetSource#TASK_OUTPUT}: the task whose output to save
- * @param key    for {@link AssetSource#TASK_OUTPUT}: the output key; send this or {@code index}
- * @param index  for {@link AssetSource#TASK_OUTPUT}: the zero-based output position; send this or
- *               {@code key}
+ * @param key    for {@link AssetSource#TASK_OUTPUT}: the output key; required by the service when
+ *               the task has more than one output
  * @param fileId for {@link AssetSource#UPLOAD}: the committed upload
- * @param url    for {@link AssetSource#URL}: the public address to download
- * @param name   optional display name, up to 80 characters; the service defaults it to
- *               {@code Saved asset}
+ * @param name   optional display name, up to 120 characters
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
-public record CreateAssetRequest(AssetSource source, String taskId, String key, Integer index, String fileId,
-                                 String url, String name) {
+public record CreateAssetRequest(AssetSource source, String taskId, String key, String fileId, String name) {
 
     public CreateAssetRequest {
         Objects.requireNonNull(source, "source");
@@ -41,30 +36,27 @@ public record CreateAssetRequest(AssetSource source, String taskId, String key, 
         }
         taskId = taskId == null ? null : Internal.requireIdentifier(taskId, "taskId");
         fileId = fileId == null ? null : Internal.requireIdentifier(fileId, "fileId");
-        url = url == null ? null : Internal.requireText(url, "url");
-        if (index != null && index < 0) {
-            throw new IllegalArgumentException("index must not be negative");
-        }
         // Each source needs its own field. Checking only that much is deliberate: what else the
         // service accepts alongside it is the service's rule to enforce.
         switch (source) {
             case TASK_OUTPUT -> Internal.requireText(taskId, "taskId");
             case UPLOAD -> Internal.requireText(fileId, "fileId");
-            case URL -> Internal.requireText(url, "url");
             default -> throw new IllegalArgumentException("unsupported source " + source);
         }
     }
 
     /**
-     * One output of a successful task, picked by position.
+     * The only output of a successful task.
+     *
+     * <p>The service refuses this with HTTP 400 when the task has more than one output; use
+     * {@link #fromTaskOutput(String, String)} for those.
      *
      * @param taskId the task that produced the output
-     * @param index  zero-based position in the task's output assets
      * @return the request
-     * @throws IllegalArgumentException when {@code taskId} is blank or {@code index} is negative
+     * @throws IllegalArgumentException when {@code taskId} is blank
      */
-    public static CreateAssetRequest fromTaskOutput(String taskId, int index) {
-        return new CreateAssetRequest(AssetSource.TASK_OUTPUT, taskId, null, index, null, null, null);
+    public static CreateAssetRequest fromTaskOutput(String taskId) {
+        return new CreateAssetRequest(AssetSource.TASK_OUTPUT, taskId, null, null, null);
     }
 
     /**
@@ -76,8 +68,7 @@ public record CreateAssetRequest(AssetSource source, String taskId, String key, 
      * @throws IllegalArgumentException when either argument is blank
      */
     public static CreateAssetRequest fromTaskOutput(String taskId, String key) {
-        return new CreateAssetRequest(AssetSource.TASK_OUTPUT, taskId, Internal.requireText(key, "key"), null,
-                null, null, null);
+        return new CreateAssetRequest(AssetSource.TASK_OUTPUT, taskId, Internal.requireText(key, "key"), null, null);
     }
 
     /**
@@ -89,29 +80,16 @@ public record CreateAssetRequest(AssetSource source, String taskId, String key, 
      * @throws IllegalArgumentException when {@code fileId} is blank
      */
     public static CreateAssetRequest fromUpload(String fileId) {
-        return new CreateAssetRequest(AssetSource.UPLOAD, null, null, null, fileId, null, null);
-    }
-
-    /**
-     * A public link, downloaded once by the service.
-     *
-     * @param url a public {@code http} or {@code https} address on port 80 or 443, without
-     *            credentials. Links to SparkRay storage are refused; save those with
-     *            {@link #fromTaskOutput(String, int)} or {@link #fromUpload(String)} instead
-     * @return the request
-     * @throws IllegalArgumentException when {@code url} is blank
-     */
-    public static CreateAssetRequest fromUrl(String url) {
-        return new CreateAssetRequest(AssetSource.URL, null, null, null, null, url, null);
+        return new CreateAssetRequest(AssetSource.UPLOAD, null, null, fileId, null);
     }
 
     /**
      * Sets the display name.
      *
-     * @param value up to 80 characters; {@code null} leaves the service default
+     * @param value up to 120 characters; {@code null} leaves the service default
      * @return a copy with the name set
      */
     public CreateAssetRequest withName(String value) {
-        return new CreateAssetRequest(source, taskId, key, index, fileId, url, value);
+        return new CreateAssetRequest(source, taskId, key, fileId, value);
     }
 }

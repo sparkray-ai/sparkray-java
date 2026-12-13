@@ -5,10 +5,10 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 /**
  * The outcome of deleting an asset.
  *
- * <p>Deleting an unknown or already deleted asset, or one in a library this key does not reach,
- * returns the same result, so the call is safe to repeat.
+ * <p>An unknown or already deleted asset is answered with HTTP 404 instead, so a repeated delete
+ * surfaces as a {@link SparkRayApiException} with {@link SparkRayErrorKind#NOT_FOUND}.
  *
- * @param id      the asset that was addressed
+ * @param id      the asset that was deleted
  * @param deleted always true
  */
 @JsonIgnoreProperties(ignoreUnknown = true)

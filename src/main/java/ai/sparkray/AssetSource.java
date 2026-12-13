@@ -16,8 +16,6 @@ public enum AssetSource {
     TASK_OUTPUT("task_output"),
     /** A committed upload. */
     UPLOAD("upload"),
-    /** A public link the service downloaded once. */
-    URL("url"),
     /** A value this client release does not know. Never sent by a client. */
     UNKNOWN("");
 

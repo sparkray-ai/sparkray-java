@@ -4,16 +4,14 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import java.util.List;
 
 /**
- * One page of saved assets.
+ * The result of an asset listing: every matching asset, in one response.
  *
- * <p>To continue, repeat the same {@link AssetFilter} with only the cursor moved:
- * {@code filter.withCursor(page.nextCursor())}. A cursor only works with the sort it came from, so
- * changing the sort between pages is refused with HTTP 400.
- * {@link SparkRayAssets#listAll(AssetFilter)} does the walk for you.
+ * <p>The listing is not paginated. The service sends {@code nextCursor} as {@code null}, so
+ * {@link #hasMore()} is false; both are kept so that code written against an earlier release still
+ * compiles.
  *
- * @param items      this page's assets
- * @param nextCursor the cursor for the next page; absent on the last page. It is opaque: pass it
- *                   back unchanged and never construct one
+ * @param items      every matching asset
+ * @param nextCursor always {@code null}; the listing is not paginated
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public record AssetPage(List<Asset> items, String nextCursor) {
@@ -23,9 +21,10 @@ public record AssetPage(List<Asset> items, String nextCursor) {
     }
 
     /**
-     * Whether another page follows.
+     * Whether another page follows. The listing is not paginated, so this is false for every
+     * response the service documents.
      *
-     * @return true when {@link #nextCursor()} is present
+     * @return true only when the service sent a non-empty {@code nextCursor}
      */
     public boolean hasMore() {
         return nextCursor != null && !nextCursor.isEmpty();

@@ -6,10 +6,6 @@ import java.util.Locale;
 /**
  * Order of an asset listing.
  *
- * <p><b>A cursor only works with the sort it came from.</b> Continue a listing with the same sort
- * it started with; a {@code nextCursor} sent with a different sort is refused by the service with
- * HTTP 400, which this client surfaces as it is and does not retry.
- *
  * <p>Unlike the response-side enums, this one has no fallback constant: it is only ever sent, and
  * {@link #fromWireValue(String)} refuses a value the contract does not list, so a typo fails
  * locally instead of costing a round trip.

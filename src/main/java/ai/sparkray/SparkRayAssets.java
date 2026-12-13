@@ -20,8 +20,8 @@ import java.util.UUID;
  * owner and admin can save, rename, favorite and delete anything; developer can save, and rename,
  * favorite or delete what they saved; billing and readonly can only read and use assets.
  *
- * <p>Responses never contain a public or permanent link. {@link Asset#previewUrl()} is a private
- * preview signed for at most 20 minutes, so store {@link Asset#uri()}, never the preview.
+ * <p>Responses never contain a public or permanent link. {@link Asset#previewUrl()} is a
+ * short-lived signed URL, so store {@link Asset#uri()}, never the signed URL.
  *
  * <p>Every method accepts an asset either as its bare id ({@code ast_...}) or as its
  * {@code sparkray://a/ast_...} reference, and refuses a blank one locally, before any request. A
@@ -34,9 +34,9 @@ import java.util.UUID;
  */
 public final class SparkRayAssets {
 
-    // The longest name the service accepts, in characters. Used only to cut the default name taken
-    // from a file name, never to refuse a name the caller chose: that check is the service's.
-    private static final int DEFAULT_NAME_MAX_CODE_POINTS = 80;
+    // The longest name the API contract accepts, in characters. Used only to cut the default name
+    // taken from a file name, never to refuse a name the caller chose: that check is the service's.
+    private static final int DEFAULT_NAME_MAX_CODE_POINTS = 120;
 
     private final SparkRayClient client;
 
@@ -93,9 +93,9 @@ public final class SparkRayAssets {
     }
 
     /**
-     * Lists the first page of ready assets, newest first.
+     * Lists every asset in the library, newest first.
      *
-     * @return the first page
+     * @return every asset, in one response
      * @throws SparkRayException       when the service rejects the request
      * @throws SparkRayProtocolException  when the response is not the documented envelope
      * @throws SparkRayTransportException when no usable response is obtained
@@ -105,19 +105,17 @@ public final class SparkRayAssets {
     }
 
     /**
-     * Lists one page of ready assets.
+     * Lists every asset matching a filter ({@code GET /api/v1/assets}).
      *
-     * <p>Continue with {@code filter.withCursor(page.nextCursor())}, keeping every other field,
-     * the sort included, unchanged; or use {@link #listAll(AssetFilter)}. A cursor sent with a
-     * different sort than the one it came from is refused with HTTP 400, which is surfaced as it is
-     * and not retried: resending it cannot succeed.
+     * <p>The listing is not paginated: one request returns every match, and
+     * {@link AssetPage#nextCursor()} is null.
      *
      * @param filter the filter and order to apply; use {@link AssetFilter#all()} for none
-     * @return the matching page
+     * @return every matching asset, in one response
      * @throws NullPointerException    when {@code filter} is null
-     * @throws SparkRayException       when the service rejects the request: 400 for a cursor from
-     *                                 another sort or a filter it does not support, 403 for a key
-     *                                 without the {@code read_assets} permission
+     * @throws SparkRayException       when the service rejects the request: 400 for a filter it does
+     *                                 not support, 403 for a key without the {@code read_assets}
+     *                                 permission
      * @throws SparkRayProtocolException  when the response is not the documented envelope
      * @throws SparkRayTransportException when no usable response is obtained
      */
@@ -128,36 +126,32 @@ public final class SparkRayAssets {
     }
 
     /**
-     * Every ready asset, newest first, page by page.
+     * Every asset in the library; a convenience for {@code list().items()}.
      *
-     * @return a lazy iterable; see {@link #listAll(AssetFilter)}
+     * @return every asset
+     * @throws SparkRayException       when the service rejects the request
+     * @throws SparkRayProtocolException  when the response is not the documented envelope
+     * @throws SparkRayTransportException when no usable response is obtained
      */
     public Iterable<Asset> listAll() {
         return listAll(AssetFilter.all());
     }
 
     /**
-     * Every matching asset, page by page, following {@code nextCursor} until the last page.
+     * Every asset matching a filter; a convenience for {@code list(filter).items()}.
      *
-     * <p>Lazy: a page is requested only when iteration reaches it, so breaking out of the loop
-     * stops the fetching, and each new iteration starts again from the filter's own cursor. The
-     * filter, the sort included, is sent unchanged on every page; only the cursor moves. The
-     * filter's {@code limit} sets the page size, not the total.
+     * <p>Makes exactly one request, at call time: the listing is not paginated, so there is no
+     * cursor to follow.
      *
-     * <p>Failures surface from the iterator's {@code hasNext()} as the same exceptions
-     * {@link #list(AssetFilter)} throws. A service that hands back a cursor it already returned
-     * would loop forever, so that ends the walk with a {@link SparkRayProtocolException}.
-     *
-     * @param filter the filter and order to apply on every page
-     * @return a lazy iterable over every matching asset
-     * @throws NullPointerException when {@code filter} is null
+     * @param filter the filter and order to apply
+     * @return every matching asset
+     * @throws NullPointerException    when {@code filter} is null
+     * @throws SparkRayException       when the service rejects the request
+     * @throws SparkRayProtocolException  when the response is not the documented envelope
+     * @throws SparkRayTransportException when no usable response is obtained
      */
     public Iterable<Asset> listAll(AssetFilter filter) {
-        Objects.requireNonNull(filter, "filter");
-        return new CursorWalk<>(filter.cursor(), cursor -> {
-            AssetPage page = list(filter.withCursor(cursor));
-            return new CursorWalk.Page<>(page.items(), page.nextCursor());
-        }, "asset listing");
+        return list(filter).items();
     }
 
     /**
@@ -185,7 +179,7 @@ public final class SparkRayAssets {
      * {@code Idempotency-Key} and is retried automatically.
      *
      * @param assetId  {@code ast_...} or {@code sparkray://a/ast_...}
-     * @param name     the new name, 1 to 80 characters; {@code null} leaves the name unchanged
+     * @param name     the new name, 1 to 120 characters; {@code null} leaves the name unchanged
      * @param favorite the new favorite mark; {@code null} leaves it unchanged
      * @return the updated asset
      * @throws IllegalArgumentException when {@code assetId} is blank, or when both {@code name} and
@@ -214,15 +208,15 @@ public final class SparkRayAssets {
     /**
      * Deletes an asset.
      *
-     * <p>It disappears at once and its {@code uri} stops working in new requests. Deleting an
-     * unknown or already deleted asset returns the same result, so the call is safe to repeat and is
-     * retried automatically.
+     * <p>Its {@code uri} stops working in new requests. A network failure or 5xx is retried
+     * automatically; when an earlier attempt did delete the asset before its response was lost,
+     * the retry is answered with 404.
      *
      * @param assetId {@code ast_...} or {@code sparkray://a/ast_...}
      * @return the deletion result
      * @throws IllegalArgumentException when {@code assetId} is blank or an empty reference
-     * @throws SparkRayException        with status 403 when the key lacks the {@code manage_assets}
-     *                                  permission
+     * @throws SparkRayException        with status 404 for an unknown or already deleted asset, and
+     *                                  403 when the key lacks the {@code manage_assets} permission
      * @throws SparkRayProtocolException   when the response is not the documented envelope
      * @throws SparkRayTransportException  when no usable response is obtained
      */
@@ -264,7 +258,7 @@ public final class SparkRayAssets {
      *
      * @param path        the file to upload
      * @param contentType its media type; {@code null} infers it from the extension
-     * @param name        the asset name; {@code null} uses the file name, cut to 80 characters
+     * @param name        the asset name; {@code null} uses the file name, cut to 120 characters
      * @return the saved asset
      * @throws NullPointerException     when {@code path} is null
      * @throws IllegalArgumentException when the type cannot be inferred, or the file is empty or
