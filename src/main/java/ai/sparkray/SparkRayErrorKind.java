@@ -55,6 +55,10 @@ public enum SparkRayErrorKind {
     WAIT_TIMEOUT,
     /** The task ended {@code failed}, {@code expired} or {@code canceled}. */
     TASK_FAILED,
+    /** A text stream reported an error inside the stream; the partial text is kept. */
+    STREAM_ERROR,
+    /** A text stream ended or broke off before {@code [DONE]}; the partial text and task ID are kept. */
+    STREAM_INTERRUPTED,
     /** A webhook delivery failed signature or timestamp verification. */
     WEBHOOK_VERIFICATION,
     /** No usable response was obtained from the network. */

@@ -13,7 +13,7 @@ package ai.sparkray;
 public abstract sealed class SparkRayException extends RuntimeException
         permits SparkRayApiException, SparkRayProtocolException, SparkRayTransportException,
                 SparkRayWaitTimeoutException, SparkRayUploadException, SparkRayWebhookException,
-                SparkRaySpendGuardException, SparkRayTaskFailedException {
+                SparkRaySpendGuardException, SparkRayTaskFailedException, SparkRayStreamException {
 
     private static final long serialVersionUID = 1L;
 

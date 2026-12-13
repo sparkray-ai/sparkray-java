@@ -7,6 +7,10 @@
   > 0, worst case `max(amountUsd, maxAmountUsd)`, optional ceiling).
 - `importFile(url[, token])`: `POST /api/v1/files/import` stores a remote weights file as an upload
   (`token` only for `huggingface.co`, never logged); not retried automatically.
+- `streamText(model, input, onText)`: `POST /api/v1/jobs/stream` with the stream rules of the contract
+  (status and content type checked first, JSON errors typed, `SparkRayStreamException` with the partial
+  text and task ID for an in-stream error or a missing `[DONE]`); never retried. New kinds
+  `STREAM_ERROR` and `STREAM_INTERRUPTED`; `StreamedText`.
 - `createUploadUrl(String, long)`, `uploadBytes(byte[], String)` and `uploadFile(Path, String)`: the
   contract takes any media type as a string; `UploadContentType` stays as a convenience.
   `SparkRayClient.MAX_UPLOAD_BYTES` (100 MiB, the contract's ceiling for a declared upload).

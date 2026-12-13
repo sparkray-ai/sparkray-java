@@ -5,7 +5,10 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.Module;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.BufferedReader;
 import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.math.BigDecimal;
 import java.net.URI;
 import java.net.http.HttpClient;
@@ -28,6 +31,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Consumer;
 
 /**
  * Java client for the SparkRay generation platform.
@@ -40,6 +44,9 @@ import java.util.UUID;
  * URLs and callback signature verification. Upload is also how a local image, video or audio file
  * reaches a chat model: send the {@code sparkray://f/...} URI that {@link #uploadFile} returns in an
  * {@code image_url}, {@code video_url} or {@code audio_url} content part.
+ *
+ * <p>For a text model without another SDK, {@link #streamText(String, Map, java.util.function.Consumer)}
+ * streams one answer over the job surface.
  *
  * <p>Files used again and again belong in the asset library, {@link #assets()}: a saved file keeps
  * a stable {@code sparkray://a/...} reference until it is deleted, where an upload's {@code sparkray://f/}
@@ -1525,6 +1532,171 @@ public final class SparkRayClient {
             body.put("key", key);
         }
         return call("POST", "/common/download-url", body, Map.of(), true, requestTimeout, DownloadTicket.class);
+    }
+
+    // ── Text stream ─────────────────────────────────────────────────────
+
+    /**
+     * Runs a text model and streams its answer ({@code POST /api/v1/jobs/stream}).
+     *
+     * <p><b>This is a paid request.</b> Needs the {@code run_models} permission. The response is
+     * Server-Sent Events: chat-completion chunks as {@code data: {...}} lines, terminated by
+     * {@code data: [DONE]}. Each non-empty {@code choices[0].delta.content} is handed to
+     * {@code onText} as it arrives, and the whole text is returned once {@code [DONE]} is read.
+     *
+     * <p><b>Never retried automatically</b>, not even after a network error or a 5xx: a retry is a
+     * second paid request. The status and content type are checked before anything is parsed:
+     *
+     * <ul>
+     *   <li>A failure before the stream starts (a JSON error body with the real HTTP status, such as
+     *       402, 403, 429, 502 or 503) is a {@link SparkRayApiException}.</li>
+     *   <li>An {@code error} object inside a {@code data:} event raises
+     *       {@link SparkRayStreamException} ({@link SparkRayErrorKind#STREAM_ERROR}).</li>
+     *   <li>A stream that ends or breaks off without {@code [DONE]} raises
+     *       {@link SparkRayStreamException} ({@link SparkRayErrorKind#STREAM_INTERRUPTED}).</li>
+     * </ul>
+     *
+     * <p>Both stream failures carry the partial text and the task ID from
+     * {@code X-SparkRay-Task-Id}. The request timeout bounds the wait for the response to start, not
+     * the length of the stream. Each {@code data:} line is read as one event.
+     *
+     * @param model  a text model ID from the catalogue
+     * @param input  chat-completion parameters, such as {@code messages} and {@code max_tokens}
+     * @param onText receives each piece of text as it arrives; {@code null} to only collect it
+     * @return the task ID and the complete text
+     * @throws NullPointerException     when {@code input} is null
+     * @throws IllegalArgumentException when {@code model} is blank
+     * @throws SparkRayApiException     when the service refuses before the stream starts
+     * @throws SparkRayStreamException  when the stream reports an error or ends without
+     *                                  {@code [DONE]}
+     * @throws SparkRayProtocolException  when the response is neither an event stream nor a JSON error
+     * @throws SparkRayTransportException when no response is obtained
+     */
+    public StreamedText streamText(String model, Map<String, Object> input, Consumer<String> onText) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("model", Internal.requireText(model, "model"));
+        body.put("input", Objects.requireNonNull(input, "input"));
+        HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/jobs/stream"))
+                .timeout(requestTimeout)
+                .header("Accept", "text/event-stream")
+                .header("Accept-Language", errorLanguage)
+                .header("Authorization", "Bearer " + apiKey)
+                .header("User-Agent", USER_AGENT)
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(serialize(body), StandardCharsets.UTF_8))
+                .build();
+
+        HttpResponse<InputStream> response;
+        try {
+            response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        } catch (HttpTimeoutException timedOut) {
+            throw new SparkRayTimeoutException(requestTimeout);
+        } catch (IOException failure) {
+            throw new SparkRayTransportException("the stream request failed", failure);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new SparkRayTransportException("interrupted while awaiting the stream", interrupted);
+        }
+
+        int status = response.statusCode();
+        String contentType = response.headers().firstValue("Content-Type").orElse("");
+        String taskId = response.headers().firstValue("X-SparkRay-Task-Id").orElse("");
+        if (status != 200 || !contentType.toLowerCase(Locale.ROOT).startsWith("text/event-stream")) {
+            String headerRequestId = response.headers().firstValue("X-SparkRay-Request-Id")
+                    .orElse(response.headers().firstValue("X-Request-Id").orElse(""));
+            byte[] raw;
+            try (InputStream in = response.body()) {
+                raw = in.readNBytes((int) MAX_RESPONSE_BYTES);
+            } catch (IOException failure) {
+                throw new SparkRayTransportException("the stream's error response could not be read", failure);
+            }
+            throw streamRefusal(status, contentType, raw, headerRequestId, retryAfterOf(response));
+        }
+
+        StringBuilder text = new StringBuilder();
+        boolean done = false;
+        try (BufferedReader reader = new BufferedReader(new InputStreamReader(response.body(), StandardCharsets.UTF_8))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                // Comments (":"), "event:", "id:" and blank separator lines carry no text.
+                if (!line.startsWith("data:")) {
+                    continue;
+                }
+                String data = line.substring("data:".length()).trim();
+                if (data.isEmpty()) {
+                    continue;
+                }
+                if (data.equals("[DONE]")) {
+                    done = true;
+                    break;
+                }
+                JsonNode chunk;
+                try {
+                    chunk = mapper.readTree(data);
+                } catch (JsonProcessingException malformed) {
+                    throw new SparkRayStreamException("a stream event was not JSON", SparkRayErrorKind.STREAM_ERROR,
+                            text.toString(), taskId, malformed);
+                }
+                JsonNode error = chunk == null ? null : chunk.get("error");
+                if (error != null && !error.isNull()) {
+                    String message = error.isObject() ? error.path("message").asText("") : error.asText("");
+                    throw new SparkRayStreamException(message.isEmpty() ? "the stream reported an error"
+                            : "the stream reported an error: " + message, SparkRayErrorKind.STREAM_ERROR,
+                            text.toString(), taskId, null);
+                }
+                JsonNode content = chunk == null ? null
+                        : chunk.path("choices").path(0).path("delta").path("content");
+                if (content != null && content.isTextual() && !content.asText().isEmpty()) {
+                    String piece = content.asText();
+                    text.append(piece);
+                    if (onText != null) {
+                        onText.accept(piece);
+                    }
+                }
+            }
+        } catch (IOException failure) {
+            throw new SparkRayStreamException("the stream broke off before [DONE]",
+                    SparkRayErrorKind.STREAM_INTERRUPTED, text.toString(), taskId, failure);
+        }
+        if (!done) {
+            throw new SparkRayStreamException("the stream ended without [DONE]", SparkRayErrorKind.STREAM_INTERRUPTED,
+                    text.toString(), taskId, null);
+        }
+        return new StreamedText(taskId, text.toString());
+    }
+
+    // A response that is not an event stream: the JSON error of a failure before the stream
+    // started (envelope, or the unified error object), or something that is not the API at all.
+    private SparkRayException streamRefusal(int status, String contentType, byte[] raw, String headerRequestId,
+                                            Duration retryAfter) {
+        JsonNode parsed;
+        try {
+            parsed = mapper.readTree(raw);
+        } catch (IOException malformed) {
+            parsed = null;
+        }
+        if (parsed == null || !parsed.isObject()) {
+            return new SparkRayProtocolException("the stream answered HTTP " + status + " with "
+                    + (contentType.isEmpty() ? "no content type" : contentType)
+                    + " and a body that is not a JSON object", status, null);
+        }
+        JsonNode error = parsed.get("error");
+        if (error != null && error.isObject()) {
+            String message = error.path("message").asText("");
+            return new SparkRayApiException(message.isEmpty() ? "the stream request failed with HTTP " + status : message,
+                    status, 0, headerRequestId, retryAfter, null, textOrNull(error.get("type")),
+                    textOrNull(error.get("code")), false);
+        }
+        int code = parsed.path("code").asInt(0);
+        if (status / 100 == 2 && (code == 0 || code == 200)) {
+            return new SparkRayProtocolException("the stream answered with "
+                    + (contentType.isEmpty() ? "no content type" : contentType) + " instead of text/event-stream",
+                    status, null);
+        }
+        String requestId = parsed.path("request_id").asText("");
+        return new SparkRayApiException(parsed.path("msg").asText("the stream request failed with HTTP " + status),
+                status, code, requestId.isEmpty() ? headerRequestId : requestId, retryAfter,
+                failureReason(parsed.get("data")), null, null, false);
     }
 
     // ── Request pipeline ────────────────────────────────────────────────
