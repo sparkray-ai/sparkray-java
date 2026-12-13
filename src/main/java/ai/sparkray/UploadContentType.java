@@ -60,7 +60,8 @@ public enum UploadContentType {
     TEXT_MARKDOWN("text/markdown"),
     /**
      * LoRA weights ({@code .safetensors}), whose URI goes in {@code loras[].path}. Weights that are
-     * already hosted at a public HTTPS URL can be imported instead of uploaded.
+     * already hosted at a public HTTPS URL can be imported with
+     * {@link SparkRayClient#importFile(String)} instead of uploaded.
      */
     APPLICATION_OCTET_STREAM("application/octet-stream");
 

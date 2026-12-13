@@ -5,6 +5,8 @@
 ### Added
 - `SpendGuard` and `QuoteCheck`: the fail-closed spend guard with `BigDecimal` money (usable amount
   > 0, worst case `max(amountUsd, maxAmountUsd)`, optional ceiling).
+- `importFile(url[, token])`: `POST /api/v1/files/import` stores a remote weights file as an upload
+  (`token` only for `huggingface.co`, never logged); not retried automatically.
 - `createUploadUrl(String, long)`, `uploadBytes(byte[], String)` and `uploadFile(Path, String)`: the
   contract takes any media type as a string; `UploadContentType` stays as a convenience.
   `SparkRayClient.MAX_UPLOAD_BYTES` (100 MiB, the contract's ceiling for a declared upload).

@@ -274,6 +274,47 @@ class MediaUploadTest {
     }
 
     @Test
+    @DisplayName("importFile posts the URL, adds the token only when given, and returns the stored file")
+    void importFile() throws Exception {
+        try (StubServer server = new StubServer().onData("/api/v1/files/import", COMMITTED)) {
+            SparkRayClient client = server.client();
+            String weights = "https://huggingface.co/example/style-lora/resolve/main/style.safetensors";
+
+            UploadedFile file = client.importFile(weights);
+            assertEquals("sparkray://f/fil_abc", file.uri());
+            assertTrue(file.ready());
+            StubServer.Recorded first = server.first("/files/import");
+            assertEquals("POST", first.method());
+            assertEquals("/api/v1/files/import", first.path());
+            assertEquals("{\"url\":\"" + weights + "\"}", first.body(), "no token field when none was given");
+
+            client.importFile(weights, "hf_test_0000");
+            assertEquals("{\"url\":\"" + weights + "\",\"token\":\"hf_test_0000\"}",
+                    server.last("/files/import").body());
+
+            assertThrows(IllegalArgumentException.class, () -> client.importFile(" "));
+            assertThrows(IllegalArgumentException.class, () -> client.importFile(weights, ""),
+                    "a blank token is a mistake to report, not one to drop silently");
+            assertEquals(2, server.count("/files/import"), "the refused calls never left the process");
+        }
+    }
+
+    @Test
+    @DisplayName("a failed import is surfaced at once and not retried: each attempt is a fresh download")
+    void importFileIsNotRetried() throws Exception {
+        try (StubServer server = new StubServer().on("/api/v1/files/import", (request, exchange) ->
+                StubServer.respond(exchange, 502, "{\"code\":502,\"msg\":\"remote download failed\","
+                        + "\"request_id\":\"req_import\"}"))) {
+            SparkRayApiException failure = assertThrows(SparkRayApiException.class,
+                    () -> server.client().importFile("https://example.test/style.safetensors"));
+
+            assertEquals(502, failure.httpStatus());
+            assertEquals("req_import", failure.requestId());
+            assertEquals(1, server.count("/files/import"));
+        }
+    }
+
+    @Test
     @DisplayName("a download URL can be minted for a named output")
     void downloadUrl() throws Exception {
         try (StubServer server = new StubServer().onData("/api/v1/common/download-url", """

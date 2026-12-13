@@ -1435,6 +1435,61 @@ public final class SparkRayClient {
     }
 
     /**
+     * Imports a weights file from a public HTTPS URL ({@code POST /api/v1/files/import}).
+     *
+     * <p>Free; needs the {@code run_models} permission. See {@link #importFile(String, String)}.
+     *
+     * @param url a direct public HTTPS URL to a {@code .safetensors} file
+     * @return the stored file, in the same shape as a committed upload
+     * @throws IllegalArgumentException when {@code url} is blank
+     * @throws SparkRayException        when the service refuses the import
+     * @throws SparkRayProtocolException   when the response is not the documented envelope
+     * @throws SparkRayTransportException  when no usable response is obtained
+     */
+    public UploadedFile importFile(String url) {
+        return importFile(url, null);
+    }
+
+    /**
+     * Imports a weights file from a public HTTPS URL, with an access token for that one download
+     * ({@code POST /api/v1/files/import}).
+     *
+     * <p>Free; needs the {@code run_models} permission. The service downloads the file once and
+     * stores it as an upload of this account, so the result has the same shape as
+     * {@link #commitUploadedFile(String)}: place {@link UploadedFile#uri()} in a model input, for
+     * example {@code loras[].path}. Like an upload, the stored file is temporary.
+     *
+     * <p>{@code url} must be a direct HTTPS link to the file itself; a bare repository ID is not
+     * accepted. {@code token} is accepted only when the URL's host is {@code huggingface.co}: the
+     * service sends it as a Bearer header for this one download and never stores it, and refuses a
+     * token for any other host with HTTP 400. This client never logs it.
+     *
+     * <p>The service answers only once the download is done, so the call is bounded by
+     * {@link #uploadTimeout()} rather than the per-call request timeout. Not retried automatically:
+     * each attempt is a fresh download.
+     *
+     * @param url   a direct public HTTPS URL to a {@code .safetensors} file
+     * @param token an access token for that download, or {@code null} for none
+     * @return the stored file, in the same shape as a committed upload
+     * @throws IllegalArgumentException when {@code url} is blank, or {@code token} is blank rather
+     *                                  than {@code null}
+     * @throws SparkRayException        when the service refuses the import: 400 for an unsupported
+     *                                  or private URL, a token for an unsupported host, or an
+     *                                  incomplete file; 429 when imports are rate limited; 502 when
+     *                                  the remote download fails
+     * @throws SparkRayProtocolException   when the response is not the documented envelope
+     * @throws SparkRayTransportException  when no usable response is obtained
+     */
+    public UploadedFile importFile(String url, String token) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("url", Internal.requireText(url, "url"));
+        if (token != null) {
+            body.put("token", Internal.requireText(token, "token"));
+        }
+        return call("POST", "/files/import", body, Map.of(), false, uploadTimeout, UploadedFile.class);
+    }
+
+    /**
      * Mints a fresh signed URL for the first output of a task.
      *
      * <p>Free.
