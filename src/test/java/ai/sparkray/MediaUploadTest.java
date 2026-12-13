@@ -79,18 +79,38 @@ class MediaUploadTest {
     }
 
     @Test
-    @DisplayName("an oversized file is refused locally, before any request is made")
+    @DisplayName("a declaration above the contract's 100 MiB, an empty one or a blank type is refused locally")
     void oversizedRefusedLocally() throws Exception {
         try (StubServer server = uploadStub()) {
             SparkRayClient client = server.client();
 
+            assertEquals(104_857_600L, SparkRayClient.MAX_UPLOAD_BYTES, "bytes has maximum 104857600 in the contract");
             assertThrows(IllegalArgumentException.class,
-                    () -> client.createUploadUrl(UploadContentType.IMAGE_PNG, 11L * 1024 * 1024));
+                    () -> client.createUploadUrl(UploadContentType.IMAGE_PNG, SparkRayClient.MAX_UPLOAD_BYTES + 1));
             assertThrows(IllegalArgumentException.class,
-                    () -> client.createUploadUrl(UploadContentType.VIDEO_MP4, 91L * 1024 * 1024));
+                    () -> client.createUploadUrl("video/mp4", SparkRayClient.MAX_UPLOAD_BYTES + 1));
             assertThrows(IllegalArgumentException.class,
                     () -> client.createUploadUrl(UploadContentType.IMAGE_PNG, 0));
-            assertEquals(0, server.count("/upload-url"), "none of the three left the process");
+            assertThrows(IllegalArgumentException.class, () -> client.createUploadUrl("  ", 4));
+            assertThrows(IllegalArgumentException.class, () -> client.createUploadUrl("image/png\r\nX: y", 4));
+            assertEquals(0, server.count("/upload-url"), "none of them left the process");
+        }
+    }
+
+    @Test
+    @DisplayName("any media type string is sent as it is; the enum is only a convenience")
+    void anyContentTypeString() throws Exception {
+        try (StubServer server = uploadStub()) {
+            SparkRayClient client = server.client();
+
+            client.createUploadUrl("image/heic", 4);
+            assertTrue(server.first("/upload-url").body().contains("\"contentType\":\"image/heic\""),
+                    "a type outside the enum is not refused locally");
+
+            UploadedFile file = client.uploadBytes(new byte[] {1, 2, 3, 4}, "model/gltf-binary");
+            assertEquals("sparkray://f/fil_abc", file.uri());
+            assertTrue(server.last("/upload-url").body().contains("\"contentType\":\"model/gltf-binary\""));
+            assertTrue(server.last("/upload-url").body().contains("\"bytes\":4"));
         }
     }
 
@@ -142,12 +162,13 @@ class MediaUploadTest {
         assertEquals(Optional.empty(), UploadContentType.fromFileName("trailing."));
         assertEquals(Optional.empty(), UploadContentType.fromFileName(null));
 
-        assertEquals(10L * 1024 * 1024, UploadContentType.IMAGE_PNG.maxBytes());
-        assertEquals(90L * 1024 * 1024, UploadContentType.AUDIO_WAV.maxBytes());
+        assertEquals(SparkRayClient.MAX_UPLOAD_BYTES, UploadContentType.IMAGE_PNG.maxBytes());
+        assertEquals(SparkRayClient.MAX_UPLOAD_BYTES, UploadContentType.AUDIO_WAV.maxBytes(),
+                "the contract has one upload ceiling, not one per type");
     }
 
     @Test
-    @DisplayName("reference documents resolve from their extension and share the 90 MiB ceiling")
+    @DisplayName("reference documents resolve from their extension and share the upload ceiling")
     void documentTypes() {
         assertEquals(Optional.of(UploadContentType.APPLICATION_PDF), UploadContentType.fromFileName("brief.PDF"));
         assertEquals(Optional.of(UploadContentType.APPLICATION_DOCX), UploadContentType.fromFileName("a.docx"));
@@ -165,7 +186,7 @@ class MediaUploadTest {
         assertEquals(Optional.of(UploadContentType.TEXT_MARKDOWN), UploadContentType.fromFileName("a.markdown"));
         assertEquals(UploadContentType.TEXT_MARKDOWN, UploadContentType.fromMediaType("text/markdown"));
 
-        assertEquals(90L * 1024 * 1024, UploadContentType.APPLICATION_PDF.maxBytes());
+        assertEquals(SparkRayClient.MAX_UPLOAD_BYTES, UploadContentType.APPLICATION_PDF.maxBytes());
         assertTrue(UploadContentType.APPLICATION_PDF.document());
         assertTrue(UploadContentType.TEXT_PLAIN.document());
         assertFalse(UploadContentType.IMAGE_PNG.document());
@@ -186,26 +207,27 @@ class MediaUploadTest {
     }
 
     @Test
-    @DisplayName("LoRA weights map from .safetensors to application/octet-stream, with a 2 GiB ceiling")
+    @DisplayName("LoRA weights map from .safetensors to application/octet-stream, under the same ceiling")
     void loraWeights() throws Exception {
         assertEquals(Optional.of(UploadContentType.APPLICATION_OCTET_STREAM),
                 UploadContentType.fromFileName("style-v2.SAFETENSORS"));
         assertEquals(UploadContentType.APPLICATION_OCTET_STREAM,
                 UploadContentType.fromMediaType("application/octet-stream"));
-        assertEquals(2L * 1024 * 1024 * 1024, UploadContentType.APPLICATION_OCTET_STREAM.maxBytes());
+        assertEquals(SparkRayClient.MAX_UPLOAD_BYTES, UploadContentType.APPLICATION_OCTET_STREAM.maxBytes());
         assertFalse(UploadContentType.APPLICATION_OCTET_STREAM.document(),
                 "weights are not a reference document, whatever their media type looks like");
 
         try (StubServer server = uploadStub()) {
             SparkRayClient client = server.client();
 
-            client.createUploadUrl(UploadContentType.APPLICATION_OCTET_STREAM, 1536L * 1024 * 1024);
+            client.createUploadUrl(UploadContentType.APPLICATION_OCTET_STREAM, SparkRayClient.MAX_UPLOAD_BYTES);
             String body = server.first("/upload-url").body();
             assertTrue(body.contains("\"contentType\":\"application/octet-stream\""), body);
-            assertTrue(body.contains("\"bytes\":1610612736"), "1.5 GiB is above every other ceiling: " + body);
+            assertTrue(body.contains("\"bytes\":104857600"), "exactly the ceiling is allowed: " + body);
 
             assertThrows(IllegalArgumentException.class,
-                    () -> client.createUploadUrl(UploadContentType.APPLICATION_OCTET_STREAM, 2L * 1024 * 1024 * 1024 + 1));
+                    () -> client.createUploadUrl(UploadContentType.APPLICATION_OCTET_STREAM,
+                            SparkRayClient.MAX_UPLOAD_BYTES + 1));
             assertEquals(1, server.count("/upload-url"), "the oversized declaration never left the process");
         }
     }

@@ -5,6 +5,9 @@
 ### Added
 - `SpendGuard` and `QuoteCheck`: the fail-closed spend guard with `BigDecimal` money (usable amount
   > 0, worst case `max(amountUsd, maxAmountUsd)`, optional ceiling).
+- `createUploadUrl(String, long)`, `uploadBytes(byte[], String)` and `uploadFile(Path, String)`: the
+  contract takes any media type as a string; `UploadContentType` stays as a convenience.
+  `SparkRayClient.MAX_UPLOAD_BYTES` (100 MiB, the contract's ceiling for a declared upload).
 - `SparkRayClient.run(request, maxCostUsd[, idempotencyKey])`: quote, check, create with
   `expectedCost`, wait; raises `SparkRayTaskFailedException` for a failed, expired or canceled task.
 - `SparkRayErrorKind` and `SparkRayException.kind()`, covering both response dialects;
@@ -59,6 +62,8 @@
 - `AssetFilter.withSources`, `withCollectionId`, `withCursor` and `withLimit` (not parameters of the
   asset listing); `Asset.updatedAt` and `Asset.modelName` (not sent by the API).
 - `UsageReport.currency` (not sent by the API).
+- The per-type upload ceilings of `UploadContentType` (10 MiB / 90 MiB / 2 GiB were not contract
+  numbers); `maxBytes()` now returns the single contract ceiling for every type.
 
 ### Fixed
 - A 400 from `GET /v1/tasks` for an invalid filter or cursor arrives in the envelope dialect; it is now

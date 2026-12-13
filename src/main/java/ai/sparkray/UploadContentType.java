@@ -6,69 +6,63 @@ import java.util.Map;
 import java.util.Optional;
 
 /**
- * Media types accepted by direct upload, with the size ceiling that applies to each.
+ * Common media types for direct upload, with the file extensions they are inferred from.
  *
- * <p>A publicly reachable HTTPS URL can be placed in model input directly and needs no upload
- * at all; these types matter only for bytes held locally.
- *
- * <p>The document types (PDF, Office, iWork, plain text and Markdown) are reference files for the
- * models whose schema asks for one. The service checks only that the bytes belong to the declared
- * family; it does not read the content.
+ * <p>A convenience, not a list the API restricts uploads to: the upload ticket takes any media type
+ * as a plain string ({@link SparkRayClient#createUploadUrl(String, long)}), and whether a model
+ * accepts the file is decided when the task input is validated. A publicly reachable HTTPS URL can
+ * be placed in model input directly and needs no upload at all.
  *
  * <p>{@link #APPLICATION_OCTET_STREAM} carries LoRA weights: a {@code .safetensors} file, for a
  * model input's {@code loras[].path}.
  */
 public enum UploadContentType {
 
-    /** JPEG image, up to 10 MiB. */
-    IMAGE_JPEG("image/jpeg", 10L * 1024 * 1024),
-    /** PNG image, up to 10 MiB. */
-    IMAGE_PNG("image/png", 10L * 1024 * 1024),
-    /** WebP image, up to 10 MiB. */
-    IMAGE_WEBP("image/webp", 10L * 1024 * 1024),
-    /** GIF image, up to 10 MiB. */
-    IMAGE_GIF("image/gif", 10L * 1024 * 1024),
-    /** MP4 video, up to 90 MiB and 600 seconds. */
-    VIDEO_MP4("video/mp4", 90L * 1024 * 1024),
-    /** WebM video, up to 90 MiB and 600 seconds. */
-    VIDEO_WEBM("video/webm", 90L * 1024 * 1024),
-    /** MP3 audio, up to 90 MiB and 600 seconds. */
-    AUDIO_MPEG("audio/mpeg", 90L * 1024 * 1024),
-    /** WAV audio, up to 90 MiB and 600 seconds. */
-    AUDIO_WAV("audio/wav", 90L * 1024 * 1024),
-    /** PDF document, up to 90 MiB. */
-    APPLICATION_PDF("application/pdf", 90L * 1024 * 1024),
-    /** Legacy Word document ({@code .doc}), up to 90 MiB. */
-    APPLICATION_MSWORD("application/msword", 90L * 1024 * 1024),
-    /** Word document ({@code .docx}), up to 90 MiB. */
-    APPLICATION_DOCX("application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            90L * 1024 * 1024),
-    /** Legacy Excel workbook ({@code .xls}), up to 90 MiB. */
-    APPLICATION_MS_EXCEL("application/vnd.ms-excel", 90L * 1024 * 1024),
-    /** Excel workbook ({@code .xlsx}), up to 90 MiB. */
-    APPLICATION_XLSX("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            90L * 1024 * 1024),
-    /** Legacy PowerPoint deck ({@code .ppt}), up to 90 MiB. */
-    APPLICATION_MS_POWERPOINT("application/vnd.ms-powerpoint", 90L * 1024 * 1024),
-    /** PowerPoint deck ({@code .pptx}), up to 90 MiB. */
-    APPLICATION_PPTX("application/vnd.openxmlformats-officedocument.presentationml.presentation",
-            90L * 1024 * 1024),
-    /** Keynote deck ({@code .key}), up to 90 MiB. */
-    APPLICATION_KEYNOTE("application/vnd.apple.keynote", 90L * 1024 * 1024),
-    /** Pages document ({@code .pages}), up to 90 MiB. */
-    APPLICATION_PAGES("application/vnd.apple.pages", 90L * 1024 * 1024),
-    /** Numbers spreadsheet ({@code .numbers}), up to 90 MiB. */
-    APPLICATION_NUMBERS("application/vnd.apple.numbers", 90L * 1024 * 1024),
-    /** Plain UTF-8 text ({@code .txt}), up to 90 MiB. */
-    TEXT_PLAIN("text/plain", 90L * 1024 * 1024),
-    /** Markdown ({@code .md}), up to 90 MiB. */
-    TEXT_MARKDOWN("text/markdown", 90L * 1024 * 1024),
+    /** JPEG image. */
+    IMAGE_JPEG("image/jpeg"),
+    /** PNG image. */
+    IMAGE_PNG("image/png"),
+    /** WebP image. */
+    IMAGE_WEBP("image/webp"),
+    /** GIF image. */
+    IMAGE_GIF("image/gif"),
+    /** MP4 video. */
+    VIDEO_MP4("video/mp4"),
+    /** WebM video. */
+    VIDEO_WEBM("video/webm"),
+    /** MP3 audio. */
+    AUDIO_MPEG("audio/mpeg"),
+    /** WAV audio. */
+    AUDIO_WAV("audio/wav"),
+    /** PDF document. */
+    APPLICATION_PDF("application/pdf"),
+    /** Legacy Word document ({@code .doc}). */
+    APPLICATION_MSWORD("application/msword"),
+    /** Word document ({@code .docx}). */
+    APPLICATION_DOCX("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    /** Legacy Excel workbook ({@code .xls}). */
+    APPLICATION_MS_EXCEL("application/vnd.ms-excel"),
+    /** Excel workbook ({@code .xlsx}). */
+    APPLICATION_XLSX("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    /** Legacy PowerPoint deck ({@code .ppt}). */
+    APPLICATION_MS_POWERPOINT("application/vnd.ms-powerpoint"),
+    /** PowerPoint deck ({@code .pptx}). */
+    APPLICATION_PPTX("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+    /** Keynote deck ({@code .key}). */
+    APPLICATION_KEYNOTE("application/vnd.apple.keynote"),
+    /** Pages document ({@code .pages}). */
+    APPLICATION_PAGES("application/vnd.apple.pages"),
+    /** Numbers spreadsheet ({@code .numbers}). */
+    APPLICATION_NUMBERS("application/vnd.apple.numbers"),
+    /** Plain UTF-8 text ({@code .txt}). */
+    TEXT_PLAIN("text/plain"),
+    /** Markdown ({@code .md}). */
+    TEXT_MARKDOWN("text/markdown"),
     /**
-     * LoRA weights ({@code .safetensors}), up to 2 GiB. The commit checks that the file is a
-     * complete safetensors file, and its URI goes in {@code loras[].path}. The upload ticket stays
-     * valid for two hours; a file this size usually needs a longer upload timeout than the default.
+     * LoRA weights ({@code .safetensors}), whose URI goes in {@code loras[].path}. Weights that are
+     * already hosted at a public HTTPS URL can be imported instead of uploaded.
      */
-    APPLICATION_OCTET_STREAM("application/octet-stream", 2L * 1024 * 1024 * 1024);
+    APPLICATION_OCTET_STREAM("application/octet-stream");
 
     private static final Map<String, UploadContentType> BY_EXTENSION = Map.ofEntries(
             Map.entry("jpg", IMAGE_JPEG),
@@ -96,11 +90,9 @@ public enum UploadContentType {
             Map.entry("safetensors", APPLICATION_OCTET_STREAM));
 
     private final String mediaType;
-    private final long maxBytes;
 
-    UploadContentType(String mediaType, long maxBytes) {
+    UploadContentType(String mediaType) {
         this.mediaType = mediaType;
-        this.maxBytes = maxBytes;
     }
 
     /**
@@ -125,15 +117,16 @@ public enum UploadContentType {
     }
 
     /**
-     * The documented ceiling for this type.
+     * The largest size an upload ticket may declare, the same for every type:
+     * {@link SparkRayClient#MAX_UPLOAD_BYTES}.
      *
-     * <p>Checked locally so an oversized file fails before it is uploaded; the ticket returned
-     * by the service carries the authoritative limit in {@link UploadTicket#maxBytes()}.
+     * <p>Checked locally so an oversized file fails before it is uploaded; the ticket returned by
+     * the service carries the authoritative limit in {@link UploadTicket#maxBytes()}.
      *
-     * @return the documented ceiling, in bytes
+     * @return the ceiling, in bytes
      */
     public long maxBytes() {
-        return maxBytes;
+        return SparkRayClient.MAX_UPLOAD_BYTES;
     }
 
     /**
@@ -142,7 +135,9 @@ public enum UploadContentType {
      * @param mediaType for example {@code image/png}; parameters such as {@code ; charset} are
      *                  not accepted because the service matches the type exactly
      * @return the matching constant
-     * @throws IllegalArgumentException when the type is not one this platform accepts
+     * @throws IllegalArgumentException when the type is not one of these constants; such a type can
+     *                                  still be uploaded with
+     *                                  {@link SparkRayClient#createUploadUrl(String, long)}
      */
     public static UploadContentType fromMediaType(String mediaType) {
         String normalized = Internal.requireText(mediaType, "mediaType").toLowerCase(Locale.ROOT);
@@ -154,9 +149,7 @@ public enum UploadContentType {
         throw new IllegalArgumentException("unsupported upload media type: " + mediaType);
     }
 
-    // The extension table, for the test that every type the contract accepts can be inferred from
-    // some file name. The table is written by hand while the types follow the contract, and the
-    // contract once gained twelve document types the table had never heard of.
+    // The extension table, for the test that every constant can be inferred from some file name.
     static Map<String, UploadContentType> byExtension() {
         return BY_EXTENSION;
     }

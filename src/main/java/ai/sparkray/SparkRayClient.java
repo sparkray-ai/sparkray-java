@@ -99,12 +99,18 @@ public final class SparkRayClient {
     /**
      * Default budget for the leg that moves upload bytes.
      *
-     * <p>Deliberately far longer than {@link #DEFAULT_REQUEST_TIMEOUT}: audio and video are accepted
-     * up to 90 MiB, which 30 seconds only covers at a sustained 25 Mbps. A shared budget would cut
-     * large transfers halfway and report it as a local timeout, which reads like a network fault
-     * but is the client severing its own connection.
+     * <p>Deliberately far longer than {@link #DEFAULT_REQUEST_TIMEOUT}: an upload may be up to
+     * {@link #MAX_UPLOAD_BYTES}, which 30 seconds only covers on a fast link. A shared budget would
+     * cut large transfers halfway and report it as a local timeout, which reads like a network
+     * fault but is the client severing its own connection.
      */
     public static final Duration DEFAULT_UPLOAD_TIMEOUT = Duration.ofMinutes(10);
+
+    /**
+     * The largest size an upload ticket may declare, 100 MiB ({@code bytes} in the API contract's
+     * upload request). A larger declaration is refused locally, before any request.
+     */
+    public static final long MAX_UPLOAD_BYTES = 104_857_600L;
 
     /**
      * Fallback bound for {@link #waitForTerminal(String)} when no wait timeout was configured and
@@ -421,7 +427,7 @@ public final class SparkRayClient {
         /**
          * Sets the budget for the upload leg that moves bytes to object storage.
          *
-         * @param uploadTimeout a positive duration; the default allows 90 MiB over a slow link
+         * @param uploadTimeout a positive duration
          * @return this builder
          * @throws IllegalArgumentException when the duration is not positive
          */
@@ -1186,22 +1192,44 @@ public final class SparkRayClient {
      *                    actually arrived
      * @return the ticket
      * @throws NullPointerException     when {@code contentType} is null
-     * @throws IllegalArgumentException when {@code bytes} is not positive or exceeds the documented
-     *                                  ceiling for this media type
+     * @throws IllegalArgumentException when {@code bytes} is not positive or exceeds
+     *                                  {@link #MAX_UPLOAD_BYTES}
      * @throws SparkRayException        with status 413 when the service refuses the declared size
      * @throws SparkRayProtocolException   when the response is not the documented envelope
      * @throws SparkRayTransportException  when no usable response is obtained
      */
     public UploadTicket createUploadUrl(UploadContentType contentType, long bytes) {
         Objects.requireNonNull(contentType, "contentType");
+        return createUploadUrl(contentType.mediaType(), bytes);
+    }
+
+    /**
+     * Step 1 of 3, for any media type: asks for a presigned upload slot.
+     *
+     * <p>Free. The API contract takes the media type as a plain string and does not restrict it
+     * here; whether a model accepts the file is decided when the task input is validated.
+     *
+     * @param contentType the media type of what is about to be sent, for example {@code image/png}
+     * @param bytes       the exact byte count about to be sent; the commit compares it against what
+     *                    actually arrived
+     * @return the ticket
+     * @throws IllegalArgumentException when {@code contentType} is blank or contains a line break,
+     *                                  or {@code bytes} is not positive or exceeds
+     *                                  {@link #MAX_UPLOAD_BYTES}
+     * @throws SparkRayException        with status 413 when the service refuses the declared size
+     * @throws SparkRayProtocolException   when the response is not the documented envelope
+     * @throws SparkRayTransportException  when no usable response is obtained
+     */
+    public UploadTicket createUploadUrl(String contentType, long bytes) {
+        String mediaType = Internal.requireHeaderValue(contentType, "contentType");
         if (bytes <= 0) {
             throw new IllegalArgumentException("bytes must be positive");
         }
-        if (bytes > contentType.maxBytes()) {
-            throw new IllegalArgumentException(contentType.mediaType() + " uploads are limited to "
-                    + contentType.maxBytes() + " bytes, and " + bytes + " were declared");
+        if (bytes > MAX_UPLOAD_BYTES) {
+            throw new IllegalArgumentException("uploads are limited to " + MAX_UPLOAD_BYTES + " bytes, and "
+                    + bytes + " were declared");
         }
-        Map<String, Object> body = Map.of("contentType", contentType.mediaType(), "bytes", bytes);
+        Map<String, Object> body = Map.of("contentType", mediaType, "bytes", bytes);
         // No automatic retry: every call claims a fresh object key, so a retry would only leave
         // behind one more ticket nobody will ever use.
         return call("POST", "/common/upload-url", body, Map.of(), false, requestTimeout, UploadTicket.class);
@@ -1280,9 +1308,10 @@ public final class SparkRayClient {
      * @param fileId the identifier from {@link UploadTicket#fileId()}
      * @return the committed file, whose {@link UploadedFile#uri()} is what goes into task input
      * @throws IllegalArgumentException when {@code fileId} is blank
-     * @throws SparkRayException        with business code 40003 when the stored bytes do not match
-     *                                  the ticket, which cannot be fixed by committing again: start
-     *                                  over from a fresh ticket
+     * @throws SparkRayException        with status 409 when the stored bytes do not match the
+     *                                  ticket (size or content type), which cannot be fixed by
+     *                                  committing again: start over from a fresh ticket; 404 when
+     *                                  the file is unknown or expired
      * @throws SparkRayProtocolException   when the response is not the documented envelope
      * @throws SparkRayTransportException  when no usable response is obtained
      */
@@ -1303,12 +1332,32 @@ public final class SparkRayClient {
      * @param contentType their media type
      * @return the committed file; place {@link UploadedFile#uri()} into the model input field
      * @throws NullPointerException     when either argument is null
-     * @throws IllegalArgumentException when the data is empty or above the type's ceiling
+     * @throws IllegalArgumentException when the data is empty or above {@link #MAX_UPLOAD_BYTES}
      * @throws SparkRayUploadException     when storage refuses the transfer
      * @throws SparkRayException        when the ticket or the commit is rejected
      * @throws SparkRayTransportException  when no usable response is obtained
      */
     public UploadedFile uploadBytes(byte[] data, UploadContentType contentType) {
+        Objects.requireNonNull(contentType, "contentType");
+        return uploadBytes(data, contentType.mediaType());
+    }
+
+    /**
+     * Performs all three upload steps for any media type.
+     *
+     * <p>Free.
+     *
+     * @param data        the bytes to upload
+     * @param contentType their media type, for example {@code image/png}
+     * @return the committed file; place {@link UploadedFile#uri()} into the model input field
+     * @throws NullPointerException     when {@code data} is null
+     * @throws IllegalArgumentException when {@code contentType} is blank, or the data is empty or
+     *                                  above {@link #MAX_UPLOAD_BYTES}
+     * @throws SparkRayUploadException     when storage refuses the transfer
+     * @throws SparkRayException        when the ticket or the commit is rejected
+     * @throws SparkRayTransportException  when no usable response is obtained
+     */
+    public UploadedFile uploadBytes(byte[] data, String contentType) {
         Objects.requireNonNull(data, "data");
         UploadTicket ticket = createUploadUrl(contentType, data.length);
         putUploadBytes(ticket, data);
@@ -1318,15 +1367,14 @@ public final class SparkRayClient {
     /**
      * Uploads a file, inferring the media type from its extension.
      *
-     * <p>Free. The file is streamed from disk rather than read into memory, because LoRA weights
-     * ({@code .safetensors}, sent as {@link UploadContentType#APPLICATION_OCTET_STREAM}) are accepted
-     * up to 2 GiB. A file that large needs a longer {@link Builder#uploadTimeout(Duration)} than the
-     * default unless the link sustains about 30 Mbps.
+     * <p>Free. The file is streamed from disk rather than read into memory. A large file on a slow
+     * link may need a longer {@link Builder#uploadTimeout(Duration)} than the default.
      *
      * @param path the file to upload
      * @return the committed file
      * @throws NullPointerException     when {@code path} is null
-     * @throws IllegalArgumentException when the extension is not one of the accepted media types
+     * @throws IllegalArgumentException when the extension maps to no {@link UploadContentType};
+     *                                  pass the media type explicitly then
      * @throws IOException              when the file cannot be read
      * @throws SparkRayUploadException     when storage refuses the transfer
      * @throws SparkRayException        when the ticket or the commit is rejected
@@ -1349,14 +1397,33 @@ public final class SparkRayClient {
      * @param contentType its media type, which the service verifies against the bytes
      * @return the committed file
      * @throws NullPointerException     when either argument is null
-     * @throws IllegalArgumentException when the file is empty or above the type's ceiling
+     * @throws IllegalArgumentException when the file is empty or above {@link #MAX_UPLOAD_BYTES}
      * @throws IOException              when the file cannot be read
      * @throws SparkRayUploadException     when storage refuses the transfer
      * @throws SparkRayException        when the ticket or the commit is rejected
      */
     public UploadedFile uploadFile(Path path, UploadContentType contentType) throws IOException {
-        Objects.requireNonNull(path, "path");
         Objects.requireNonNull(contentType, "contentType");
+        return uploadFile(path, contentType.mediaType());
+    }
+
+    /**
+     * Uploads a file with an explicit media type given as a string, for any type.
+     *
+     * <p>Free. The file is streamed from disk, not read into memory; see {@link #uploadFile(Path)}.
+     *
+     * @param path        the file to upload
+     * @param contentType its media type, for example {@code image/png}
+     * @return the committed file
+     * @throws NullPointerException     when {@code path} is null
+     * @throws IllegalArgumentException when {@code contentType} is blank, or the file is empty or
+     *                                  above {@link #MAX_UPLOAD_BYTES}
+     * @throws IOException              when the file cannot be read
+     * @throws SparkRayUploadException     when storage refuses the transfer
+     * @throws SparkRayException        when the ticket or the commit is rejected
+     */
+    public UploadedFile uploadFile(Path path, String contentType) throws IOException {
+        Objects.requireNonNull(path, "path");
         long size = Files.size(path);
         // Open the file before asking for a ticket: a file that cannot be read should not leave a
         // claimed object key behind.
