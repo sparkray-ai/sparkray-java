@@ -167,6 +167,7 @@ try {
 | `PRICING_UNAVAILABLE`, `SERVER` | 503 on a quote or create; other 5xx |
 | `QUOTE_UNUSABLE`, `BUDGET_EXCEEDED` | Raised locally by the spend guard |
 | `WAIT_TIMEOUT`, `TASK_FAILED` | The wait ran out (carries the task ID); the task ended failed / expired / canceled |
+| `STREAM_ERROR`, `STREAM_INTERRUPTED` | A text stream failed after it started; `partialText()` and `taskId()` are kept |
 | `WEBHOOK_VERIFICATION`, `TRANSPORT`, `TIMEOUT`, `PROTOCOL`, `UPLOAD` | Local failures |
 
 **Idempotency.** Every create and retry carries an `Idempotency-Key`. Pass `null` and a UUID is
@@ -179,6 +180,7 @@ request is refused with 409, and a changed request needs a new key.
 reads, quotes, purges and keyed creates are retried on network errors, timeouts, 429 and
 500 / 502 / 503 / 504. `Retry-After` is honoured when present; one longer than 60 s is returned to
 you as the error instead of slept through. 400, 401, 402, 403, 404 and 409 are never retried.
+Streams and file imports are never retried automatically.
 
 ## Webhooks
 
@@ -203,7 +205,7 @@ authoritative record.
 
 ## Spend safety
 
-- `quote` is free and read-only; `createTask`, `run` and `retryTask` are paid.
+- `quote` is free and read-only; `createTask`, `run`, `retryTask` and `streamText` are paid.
 - `SpendGuard.check` fails closed: a missing, empty, malformed, zero or negative amount is no price,
   and no task is created. The worst case is `max(amountUsd, maxAmountUsd)`. All money is `BigDecimal`.
 - A guarded create sends `expectedCost` exactly as quoted; a 409 `PRICE_CHANGED` is never
@@ -218,13 +220,42 @@ UploadedFile file = client.uploadFile(Path.of("reference.png"));   // upload tic
 CreateTaskRequest edit = CreateTaskRequest.of("MODEL_ID_FROM_CATALOG",
         Map.of("image", file.uri(), "prompt", "slow dolly in"));  // sparkray://f/... lasts up to 24 h
 
+// Weights already hosted at a direct public HTTPS URL are imported instead of uploaded.
+UploadedFile lora = client.importFile("https://example.com/weights/style.safetensors");
+
 Asset saved = client.assets().uploadFile(Path.of("reference.png")); // long-lived sparkray://a/...
+AssetPage images = client.assets().list(AssetFilter.all().withKind(AssetKind.IMAGE).withTags("hero"));
+
 Balance balance = client.getBalance();
-UsageReport usage = client.getUsage();
+UsageReport usage = client.getUsage();   // last 30 days (UTC), both ends inclusive
+System.out.println(usage.totalSpend() + " USD settled, " + usage.heldUsd() + " USD held");
 ```
 
-The asset library (`client.assets()`) needs the `read_assets` / `manage_assets` permissions; balance
-needs `read_balance` and usage `read_usage`.
+- `uploadFile(path)` infers the media type from the extension; `uploadFile(path, "image/heic")` and
+  `uploadBytes(bytes, contentType)` take any media type as a string. A declared upload is at most
+  100 MiB (`SparkRayClient.MAX_UPLOAD_BYTES`).
+- `importFile(url, token)` accepts a `token` only for `huggingface.co` URLs; it is sent for that one
+  download and never stored.
+- The asset listing returns every match in one response (no cursor). Filters: kind, one source,
+  text search, favorite, models and tags (an asset must carry every tag), and sort.
+- The asset library (`client.assets()`) needs the `read_assets` / `manage_assets` permissions; balance
+  needs `read_balance` and usage `read_usage`.
+
+## Text models
+
+The `/v1` compatible endpoints work with existing clients for those protocols. For one streamed
+answer without another SDK, `streamText` calls `POST /api/v1/jobs/stream` (paid):
+
+```java
+StreamedText answer = client.streamText("TEXT_MODEL_ID_FROM_CATALOG",
+        Map.of("messages", List.of(Map.of("role", "user", "content", "Say hello"))),
+        System.out::print);                      // each piece as it arrives
+System.out.println("\ntask " + answer.taskId());
+```
+
+A refusal before the stream starts is a `SparkRayApiException`. An error inside the stream, or a
+stream that ends without `[DONE]`, is a `SparkRayStreamException` carrying `partialText()` and
+`taskId()`. A stream is never retried automatically: a retry is a second paid request.
 
 ## Troubleshooting
 
