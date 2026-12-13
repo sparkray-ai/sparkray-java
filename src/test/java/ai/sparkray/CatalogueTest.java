@@ -2,6 +2,7 @@ package ai.sparkray;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -85,13 +86,24 @@ class CatalogueTest {
     }
 
     @Test
-    @DisplayName("a model id with slashes becomes one path segment, not three")
-    void modelIdIsOneSegment() throws Exception {
+    @DisplayName("a model id with slashes is sent as path segments, each encoded on its own")
+    void modelIdIsSentAsPathSegments() throws Exception {
         try (StubServer server = catalogue()) {
-            ApiModel model = server.client().getModel("publisher/model-2.0/text-to-image");
+            SparkRayClient client = server.client();
+            ApiModel model = client.getModel("publisher/model-2.0/text-to-image");
 
-            assertEquals("/api/v1/models/publisher%2Fmodel-2.0%2Ftext-to-image", server.last("/models/").path());
+            assertEquals("/api/v1/models/publisher/model-2.0/text-to-image", server.last("/models/").path(),
+                    "the contract sends the model ID as path segments, not as one encoded segment");
             assertFalse(model.callable(), "available=false is not callable however enabled it is");
+
+            client.getModel("publisher/model a/edit");
+            assertEquals("/api/v1/models/publisher/model%20a/edit", server.last("/models/").path());
+
+            assertThrows(IllegalArgumentException.class, () -> client.getModel("publisher//edit"));
+            assertThrows(IllegalArgumentException.class, () -> client.getModel("publisher/../edit"));
+            assertThrows(IllegalArgumentException.class, () -> client.getModel("/publisher/edit"));
+            assertThrows(IllegalArgumentException.class, () -> client.getModel(" "));
+            assertEquals(2, server.count("/models/"), "the refused IDs never left the process");
         }
     }
 

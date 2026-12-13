@@ -682,16 +682,17 @@ public final class SparkRayClient {
      *
      * <p>Free.
      *
-     * @param model the exact identifier from the catalogue; it contains slashes, which are encoded
-     *              here into a single path segment
+     * @param model the exact identifier from the catalogue; it contains slashes and is sent as path
+     *              segments, each one encoded on its own
      * @return the model
-     * @throws IllegalArgumentException when {@code model} is blank
+     * @throws IllegalArgumentException when {@code model} is blank, or has an empty, {@code .} or
+     *                                  {@code ..} segment
      * @throws SparkRayException        with status 404 when no such model is visible to this key
      * @throws SparkRayProtocolException   when the response is not the documented envelope
      * @throws SparkRayTransportException  when no usable response is obtained
      */
     public ApiModel getModel(String model) {
-        String path = "/models/" + Internal.encodePathSegment(Internal.requireText(model, "model"));
+        String path = "/models/" + Internal.encodePathSegments(model, "model");
         return call("GET", path, null, Map.of(), true, requestTimeout, ApiModel.class);
     }
 

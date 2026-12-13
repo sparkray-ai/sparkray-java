@@ -111,6 +111,25 @@ final class Internal {
         return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
+    // A model ID contains '/', and the API contract sends it as path segments
+    // (/api/v1/models/<publisher>/<model>/<task>), not as one encoded segment. Each segment is
+    // encoded on its own; an empty, "." or ".." segment would address a different route, so it is
+    // refused locally.
+    static String encodePathSegments(String value, String label) {
+        String text = requireIdentifier(value, label);
+        StringBuilder out = new StringBuilder();
+        for (String segment : text.split("/", -1)) {
+            if (segment.isEmpty() || segment.equals(".") || segment.equals("..")) {
+                throw new IllegalArgumentException(label + " must not contain an empty, . or .. path segment");
+            }
+            if (out.length() > 0) {
+                out.append('/');
+            }
+            out.append(encodePathSegment(segment));
+        }
+        return out.toString();
+    }
+
     static void appendParameter(StringBuilder query, String name, String value) {
         if (value == null) {
             return;
