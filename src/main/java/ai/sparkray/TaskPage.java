@@ -22,11 +22,9 @@ import java.util.List;
  * }
  * }</pre>
  *
- * <p><b>Pin {@code from} and {@code to} before a walk that might cross midnight UTC.</b> Left
- * unset, the service recomputes its default window — {@code to} is tomorrow in UTC — on every
- * request, so a walk that starts at 23:59 and continues at 00:01 asks two different questions and
- * splices the answers together. Nothing reports that: the pages arrive, the loop ends, and the
- * result is quietly wrong.
+ * <p><b>Keep every filter unchanged while paging.</b> A cursor only means something to the query
+ * that issued it; changing a filter between pages splices the answers of two different questions
+ * together, and nothing reports that.
  *
  * <p>Both stop conditions are worth checking. The contract says {@code nextCursor} is present only
  * when {@code hasMore} is true, so either one saying "done" means done; trusting only one of them

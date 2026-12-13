@@ -1515,11 +1515,21 @@ public final class SparkRayClient {
                     return parsed;
                 }
                 JsonNode error = parsed.path("error");
-                String message = error.path("message").asText("");
-                failure = new SparkRayApiException(
-                        message.isEmpty() ? "the request failed with HTTP " + status : message, status, 0,
-                        headerRequestId, retryAfterOf(response), null, textOrNull(error.get("type")),
-                        textOrNull(error.get("code")), pricing);
+                if (!error.isObject() && parsed.path("code").isInt()) {
+                    // GET /v1/tasks answers an invalid filter or cursor from the shared filter
+                    // parser, in the envelope dialect (code, msg, data.reason, request_id).
+                    int code = parsed.path("code").asInt(0);
+                    String requestId = parsed.path("request_id").asText("");
+                    failure = new SparkRayApiException(parsed.path("msg").asText("the request failed with HTTP " + status),
+                            status, code, requestId.isEmpty() ? headerRequestId : requestId, retryAfterOf(response),
+                            failureReason(parsed.get("data")), null, null, pricing);
+                } else {
+                    String message = error.path("message").asText("");
+                    failure = new SparkRayApiException(
+                            message.isEmpty() ? "the request failed with HTTP " + status : message, status, 0,
+                            headerRequestId, retryAfterOf(response), null, textOrNull(error.get("type")),
+                            textOrNull(error.get("code")), pricing);
+                }
             } else {
                 int code = parsed.path("code").asInt(0);
                 String requestId = parsed.path("request_id").asText("");

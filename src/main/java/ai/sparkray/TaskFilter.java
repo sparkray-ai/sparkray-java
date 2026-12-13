@@ -5,15 +5,15 @@ import java.time.LocalDate;
 /**
  * Filter for {@link SparkRayClient#listTasks(TaskFilter)}. Any {@code null} field is omitted.
  *
- * <p>The range is a half-open UTC interval {@code [from, to)} of at most 92 days. Left unset, the
- * service defaults {@code to} to tomorrow in UTC and {@code from} to seven days before it — a
- * window that moves, which is why {@link TaskPage} asks for pinned dates before paginating.
+ * <p>The range is sent as UTC dates ({@code YYYY-MM-DD}): {@code from} is the first day and
+ * {@code to} the last day, and a date {@code to} includes that whole day. An invalid filter or
+ * cursor is answered with HTTP 400 and the reason {@code INVALID_FILTER}.
  *
- * @param from  first day, inclusive; {@code null} for the service default
- * @param to    last day, exclusive; {@code null} for the service default
+ * @param from  first UTC day, inclusive; {@code null} for no lower bound
+ * @param to    last UTC day, included in full; {@code null} for no upper bound
  * @param state one lifecycle state to select
- * @param model an exact catalogue model identifier, or a declared alias
- * @param limit page size; the contract's floor is 1 and its default is 20
+ * @param model an exact catalogue model identifier
+ * @param limit page size; the contract's floor is 1 and its default is 50
  * @param cursor the {@link TaskPage#nextCursor()} of the previous page, passed through unchanged
  */
 public record TaskFilter(LocalDate from, LocalDate to, TaskState state, String model, Integer limit,
@@ -25,7 +25,7 @@ public record TaskFilter(LocalDate from, LocalDate to, TaskState state, String m
         // client makes it a constant that will expire - the day the server relaxes to 200, this
         // would still reject 150 on its behalf, and reject it silently. Sending a value the server
         // dislikes costs one round trip and an ordinary 400, which is far cheaper than a stale
-        // local ceiling. Same stance as the X-SparkRay-Retention limit.
+        // local ceiling.
         if (limit != null && limit < 1) {
             throw new IllegalArgumentException("limit must be at least 1");
         }
@@ -51,13 +51,13 @@ public record TaskFilter(LocalDate from, LocalDate to, TaskState state, String m
     }
 
     /**
-     * Bounds the query to a half-open UTC interval.
+     * Bounds the query to a range of UTC days.
      *
      * <p>Both dates move together on purpose: a cursor is only meaningful against the query it was
      * issued for, and half a range is how a walk ends up spanning two different windows.
      *
-     * @param from first day, inclusive; {@code null} for the service default
-     * @param to   last day, exclusive; {@code null} for the service default
+     * @param from first UTC day, inclusive; {@code null} for no lower bound
+     * @param to   last UTC day, included in full; {@code null} for no upper bound
      * @return a copy with the range set
      * @throws IllegalArgumentException when {@code to} is before {@code from}
      */
@@ -75,7 +75,7 @@ public record TaskFilter(LocalDate from, LocalDate to, TaskState state, String m
     }
 
     /**
-     * @param value an exact catalogue model identifier, or a declared alias
+     * @param value an exact catalogue model identifier
      * @return a copy with the model set
      */
     public TaskFilter withModel(String value) {

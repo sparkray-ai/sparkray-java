@@ -61,6 +61,9 @@
 - `UsageReport.currency` (not sent by the API).
 
 ### Fixed
+- A 400 from `GET /v1/tasks` for an invalid filter or cursor arrives in the envelope dialect; it is now
+  read as such, so `reason()` (`INVALID_FILTER`), `businessCode()` and `requestId()` are kept.
+- `TaskFilter` documentation: a date `to` includes that whole day, and the default page size is 50.
 - `SparkRayApiException.java` declared a class extending itself, so 0.1.0 sources could not compile.
 - `review_pending` was read as a failure.
 

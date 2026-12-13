@@ -191,6 +191,28 @@ class AccountAndHistoryTest {
     }
 
     @Test
+    @DisplayName("an invalid task-list filter arrives in the envelope dialect and keeps its reason and request ID")
+    void invalidTaskFilterIsAnEnvelope() throws Exception {
+        AtomicInteger hits = new AtomicInteger();
+        try (StubServer server = new StubServer().on("/v1/tasks", (request, exchange) -> {
+            hits.incrementAndGet();
+            StubServer.respond(exchange, 400, "{\"code\":400,\"msg\":\"invalid cursor\","
+                    + "\"data\":{\"reason\":\"INVALID_FILTER\"},\"request_id\":\"req_filter\"}");
+        })) {
+            SparkRayApiException rejected = assertThrows(SparkRayApiException.class,
+                    () -> server.client().listTasks(TaskFilter.all().withCursor("not-a-cursor")));
+
+            assertEquals(400, rejected.httpStatus());
+            assertEquals(400, rejected.businessCode());
+            assertEquals(java.util.Optional.of("INVALID_FILTER"), rejected.reason());
+            assertEquals("req_filter", rejected.requestId());
+            assertEquals("invalid cursor", rejected.getMessage());
+            assertEquals(SparkRayErrorKind.INVALID_REQUEST, rejected.kind());
+            assertEquals(1, hits.get(), "a rejected filter is not retried");
+        }
+    }
+
+    @Test
     @DisplayName("the page size ceiling is the service's to enforce, not a constant frozen into this client")
     void pageSizeUpperBoundIsNotCopiedLocally() throws Exception {
         try (StubServer server = new StubServer().on("/v1/tasks", (request, exchange) -> StubServer.respond(exchange, 200, PAGE_TWO))) {
@@ -227,10 +249,8 @@ class AccountAndHistoryTest {
 
             // Every filter other than the cursor must be repeated verbatim. The contract says to
             // keep filters stable while paging, and the reason is concrete: a cursor only means
-            // anything to the query that issued it, and with from/to left empty the server
-            // recomputes its default window for every page (to being tomorrow in UTC) - so a walk
-            // that crosses midnight asks two different questions and staples the two answers
-            // together. Nothing reports that.
+            // anything to the query that issued it, so a changed filter asks two different
+            // questions and staples the two answers together. Nothing reports that.
             assertEquals("/v1/tasks?from=2026-09-13&to=2026-09-20&limit=2", server.first("/v1/tasks").path());
             assertEquals("/v1/tasks?from=2026-09-13&to=2026-09-20&limit=2&cursor=cur_page_two",
                     server.last("/v1/tasks").path());
