@@ -711,56 +711,78 @@ public final class SparkRayClient {
     }
 
     /**
-     * Reads this API key's settled spend over the service's default window.
+     * Reads this API key's usage over the service's default period, the last 30 days ending today
+     * (UTC).
      *
-     * <p>Free, but rate limited; see {@link #getUsage(LocalDate, LocalDate)} for why that matters
-     * more here than anywhere else in this client.
+     * <p>Free; needs the {@code read_usage} permission. See
+     * {@link #getUsage(LocalDate, LocalDate, String, TaskState, String)}.
      *
-     * @return the usage report for the default window, which is the seven days before tomorrow UTC
-     * @throws SparkRayException       when the service rejects the request, including 429 when the
-     *                                 account's shared reporting budget is exhausted
+     * @return the usage report for the default period
+     * @throws SparkRayException       when the service rejects the request
      * @throws SparkRayProtocolException  when the response is not the documented envelope
      * @throws SparkRayTransportException when no usable response is obtained
      */
     public UsageReport getUsage() {
-        return getUsage(null, null);
+        return getUsage(null, null, null, null, null);
     }
 
     /**
-     * Reads this API key's settled spend over a date range.
+     * Reads this API key's usage over a range of UTC days.
      *
-     * <p>Free, and scoped to this key: sibling keys and console generations are not counted.
+     * <p>Free; needs the {@code read_usage} permission. See
+     * {@link #getUsage(LocalDate, LocalDate, String, TaskState, String)}.
      *
-     * <p><b>Do not poll this to follow work in flight.</b> Two reasons, and the second one is
-     * shared with everyone else on the account. It reports settled charges only, so a task that
-     * has not finished contributes nothing yet and a period still running always reads low. And it
-     * carries its own account-wide budget — a burst of 30 requests replenishing at 30 a minute,
-     * shared by every key — whose limiter <b>fails closed</b>, so a polling loop here can lock the
-     * whole account out of its own reporting. Follow one task with {@link #waitForTerminal(String)}.
-     *
-     * <p>Late settlement is attributed to the day the task was created, so a figure read today for
-     * yesterday can still change.
-     *
-     * @param from first day of the range, inclusive; {@code null} for the service default, which
-     *             is seven days before {@code to}
-     * @param to   last day of the range, <b>exclusive</b>; {@code null} for the service default,
-     *             which is tomorrow in UTC. The range may span at most 92 days
+     * @param from first UTC day, inclusive; {@code null} for the service default
+     * @param to   last UTC day, <b>inclusive</b>; {@code null} for the service default (today)
      * @return the usage report
      * @throws IllegalArgumentException when {@code to} is before {@code from}
-     * @throws SparkRayException        when the service rejects the request, including 429 when the
-     *                                  account's shared reporting budget is exhausted and 503 when
-     *                                  the query exceeds its five-second server budget — retry that
-     *                                  one with a shorter range, not with the same one
+     * @throws SparkRayException        when the service rejects the request, for example 400 for an
+     *                                  invalid range
      * @throws SparkRayProtocolException   when the response is not the documented envelope
      * @throws SparkRayTransportException  when no usable response is obtained
      */
     public UsageReport getUsage(LocalDate from, LocalDate to) {
+        return getUsage(from, to, null, null, null);
+    }
+
+    /**
+     * Reads this API key's usage, filtered ({@code GET /api/v1/usage}).
+     *
+     * <p>Free; needs the {@code read_usage} permission, and scoped to this key. Calls are
+     * attributed to the day the task was created. {@link UsageReport#totalSpend()} sums settled
+     * charges only; unsettled reservations are reported apart, so do not poll this to follow work
+     * in flight: follow one task with {@link #waitForTerminal(String)}.
+     *
+     * @param from   first UTC day, inclusive; {@code null} for the service default, which is the
+     *               last 30 days ending today
+     * @param to     last UTC day, <b>inclusive</b>; {@code null} for the service default (today)
+     * @param model  only tasks of this model; {@code null} for all
+     * @param state  only tasks in this state; {@code null} for all
+     * @param origin only tasks from this origin, as reported in {@link UsageReport#origins()};
+     *               {@code null} for all
+     * @return the usage report
+     * @throws IllegalArgumentException when {@code to} is before {@code from}, {@code state} is
+     *                                  {@link TaskState#UNKNOWN}, or {@code model} or
+     *                                  {@code origin} is blank
+     * @throws SparkRayException        when the service rejects the request, for example 400 for an
+     *                                  invalid range or filter
+     * @throws SparkRayProtocolException   when the response is not the documented envelope
+     * @throws SparkRayTransportException  when no usable response is obtained
+     */
+    public UsageReport getUsage(LocalDate from, LocalDate to, String model, TaskState state, String origin) {
         if (from != null && to != null && to.isBefore(from)) {
             throw new IllegalArgumentException("to must not be before from");
+        }
+        if (state == TaskState.UNKNOWN) {
+            throw new IllegalArgumentException("UNKNOWN is this client's fallback, not a state to filter on");
         }
         StringBuilder query = new StringBuilder();
         Internal.appendParameter(query, "from", from == null ? null : from.toString());
         Internal.appendParameter(query, "to", to == null ? null : to.toString());
+        Internal.appendParameter(query, "model", model == null ? null : Internal.requireIdentifier(model, "model"));
+        Internal.appendParameter(query, "state", state == null ? null : state.wireValue());
+        Internal.appendParameter(query, "origin",
+                origin == null ? null : Internal.requireIdentifier(origin, "origin"));
         String path = query.length() == 0 ? "/usage" : "/usage?" + query;
         return call("GET", path, null, Map.of(), true, requestTimeout, UsageReport.class);
     }

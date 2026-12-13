@@ -30,11 +30,14 @@ class AccountAndHistoryTest {
              "someFieldAddedNextYear":true}""";
 
     private static final String USAGE = """
-            {"from":"2026-09-13","to":"2026-09-20","currency":"USD","totalCalls":3,"totalSpend":"0.27",
-             "days":[{"day":"2026-09-14","calls":2,"succeeded":1,"failed":1,"spend":"0.18"},
-                     {"day":"2026-09-19","calls":1,"succeeded":1,"failed":0,"spend":"0.09"}],
-             "models":[{"model":"publisher/model-2.0/text-to-image","calls":3,"succeeded":2,"failed":1,
-                        "spend":"0.27"}]}""";
+            {"from":"2026-09-13","to":"2026-09-19","timeZone":"UTC","totalCalls":4,"totalSpend":"0.270000000",
+             "pendingCalls":1,"heldUsd":"0.090000000",
+             "days":[{"day":"2026-09-14","calls":2,"succeeded":1,"failed":1,"spend":"0.180000000"},
+                     {"day":"2026-09-19","calls":2,"succeeded":1,"failed":0,"spend":"0.090000000"}],
+             "models":[{"model":"publisher/model-2.0/text-to-image","calls":4,"succeeded":2,"failed":1,
+                        "spend":"0.270000000","lastUsedAt":"2026-09-19T08:32:00Z"}],
+             "origins":[{"origin":"api","calls":4,"succeeded":2,"failed":1,"spend":"0.270000000"}],
+             "keys":[{"apiKeyId":"key_1","calls":4,"succeeded":2,"failed":1,"spend":"0.270000000"}]}""";
 
     private static final String PAGE_ONE = """
             {"object":"list","data":[
@@ -68,26 +71,59 @@ class AccountAndHistoryTest {
     }
 
     @Test
-    @DisplayName("usage comes back as dates and exact decimals, and its buckets are sparse")
+    @DisplayName("usage comes back as dates and exact decimals, with settled and pending apart, and sparse buckets")
     void usage() throws Exception {
         try (StubServer server = new StubServer().onData("/api/v1/usage", USAGE)) {
-            UsageReport report = server.client().getUsage(LocalDate.of(2026, 9, 13), LocalDate.of(2026, 9, 20));
+            UsageReport report = server.client().getUsage(LocalDate.of(2026, 9, 13), LocalDate.of(2026, 9, 19));
 
             assertEquals(LocalDate.of(2026, 9, 13), report.from());
-            assertEquals(LocalDate.of(2026, 9, 20), report.to(), "the upper bound is exclusive");
-            assertEquals("USD", report.currency());
-            assertEquals(3L, report.totalCalls());
-            assertEquals(new BigDecimal("0.27"), report.totalSpend());
+            assertEquals(LocalDate.of(2026, 9, 19), report.to(), "the upper bound is inclusive");
+            assertEquals("UTC", report.timeZone());
+            assertEquals(4L, report.totalCalls());
+            assertEquals(new BigDecimal("0.270000000"), report.totalSpend());
+            assertEquals(1L, report.pendingCalls(), "unsettled tasks are counted apart from the spend");
+            assertEquals(new BigDecimal("0.090000000"), report.heldUsd());
 
             assertEquals(2, report.days().size(),
                     "a seven-day range with two active days returns two buckets, not seven");
             assertEquals(LocalDate.of(2026, 9, 14), report.days().get(0).day());
-            assertEquals(new BigDecimal("0.18"), report.days().get(0).spend());
+            assertEquals(new BigDecimal("0.180000000"), report.days().get(0).spend());
             assertEquals(1L, report.days().get(0).failed());
-            assertEquals("publisher/model-2.0/text-to-image", report.models().get(0).model());
-            assertEquals(new BigDecimal("0.27"), report.models().get(0).spend());
+            UsageByModel model = report.models().get(0);
+            assertEquals("publisher/model-2.0/text-to-image", model.model());
+            assertEquals(new BigDecimal("0.270000000"), model.spend());
+            assertEquals(Instant.parse("2026-09-19T08:32:00Z"), model.lastUsedAt());
+            assertEquals("api", report.origins().get(0).origin());
+            assertEquals(4L, report.origins().get(0).calls());
+            assertEquals("key_1", report.keys().get(0).apiKeyId());
+            assertEquals(new BigDecimal("0.270000000"), report.keys().get(0).spend());
 
-            assertEquals("/api/v1/usage?from=2026-09-13&to=2026-09-20", server.first("/usage").path());
+            assertEquals("/api/v1/usage?from=2026-09-13&to=2026-09-19", server.first("/usage").path());
+        }
+    }
+
+    @Test
+    @DisplayName("usage filters go on the query string; absent arrays read as empty lists")
+    void usageFilters() throws Exception {
+        try (StubServer server = new StubServer().onData("/api/v1/usage", """
+                {"from":"2026-09-13","to":"2026-09-19","timeZone":"UTC","totalCalls":0,"totalSpend":"0",
+                 "pendingCalls":0,"heldUsd":"0"}""")) {
+            SparkRayClient client = server.client();
+            UsageReport report = client.getUsage(LocalDate.of(2026, 9, 13), LocalDate.of(2026, 9, 19),
+                    "publisher/model-2.0/text-to-image", TaskState.SUCCEEDED, "api");
+
+            assertEquals("/api/v1/usage?from=2026-09-13&to=2026-09-19&model=publisher%2Fmodel-2.0%2Ftext-to-image"
+                    + "&state=succeeded&origin=api", server.first("/usage").path());
+            assertTrue(report.days().isEmpty());
+            assertTrue(report.models().isEmpty());
+            assertTrue(report.origins().isEmpty());
+            assertTrue(report.keys().isEmpty());
+
+            assertThrows(IllegalArgumentException.class,
+                    () -> client.getUsage(null, null, null, TaskState.UNKNOWN, null));
+            assertThrows(IllegalArgumentException.class, () -> client.getUsage(null, null, " ", null, null));
+            assertThrows(IllegalArgumentException.class, () -> client.getUsage(null, null, null, null, ""));
+            assertEquals(1, server.count("/usage"), "the refused filters never left the process");
         }
     }
 
@@ -211,8 +247,9 @@ class AccountAndHistoryTest {
         String[][] endpoints = {
             {"/api/v1/chat/credit", "{\"balance\":\"999.00\",\"available\":\"999.00\",\"held\":\"0\","
                     + "\"currency\":\"USD\"}"},
-            {"/api/v1/usage", "{\"from\":\"2026-09-13\",\"to\":\"2026-09-20\",\"currency\":\"USD\","
-                    + "\"totalCalls\":0,\"totalSpend\":\"0\",\"days\":[],\"models\":[]}"},
+            {"/api/v1/usage", "{\"from\":\"2026-09-13\",\"to\":\"2026-09-19\",\"timeZone\":\"UTC\","
+                    + "\"totalCalls\":0,\"totalSpend\":\"0\",\"pendingCalls\":0,\"heldUsd\":\"0\","
+                    + "\"days\":[],\"models\":[],\"origins\":[],\"keys\":[]}"},
             {"/api/v1/jobs/retry", "{\"taskId\":\"sr_2\",\"state\":\"queued\",\"estimatedCost\":\"1\"}"},
         };
 

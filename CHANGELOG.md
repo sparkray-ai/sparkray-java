@@ -39,6 +39,10 @@
   `previewUrl()` / `preview()`), and gains `tags()` and `existing()`.
 - `CreateAssetRequest` sends only `source`, `taskId`, `key`, `fileId` and `name`;
   `fromTaskOutput(taskId)` saves a task's only output. Default asset names are cut to 120 characters.
+- `UsageReport` matches the usage response: `timeZone`, `pendingCalls`, `heldUsd`, `origins` and
+  `keys` (new `UsageByOrigin` and `UsageByKey`), `UsageByModel.lastUsedAt`; `to` is inclusive and the
+  default period is the last 30 days. New `getUsage(from, to, model, state, origin)` sends the
+  contract's filters.
 
 ### Removed
 - `quoteId`, `estimatedCost`, `maxCharge`, `expiresAt` on quotes; `TaskQuote.expired`;
@@ -54,6 +58,7 @@
   `upload`), and `CreateAssetRequest.fromTaskOutput(taskId, index)` (the contract has no `index`).
 - `AssetFilter.withSources`, `withCollectionId`, `withCursor` and `withLimit` (not parameters of the
   asset listing); `Asset.updatedAt` and `Asset.modelName` (not sent by the API).
+- `UsageReport.currency` (not sent by the API).
 
 ### Fixed
 - `SparkRayApiException.java` declared a class extending itself, so 0.1.0 sources could not compile.
