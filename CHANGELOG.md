@@ -3,6 +3,7 @@
 ## 0.2.0 — Unreleased
 
 ### Added
+- `listModelIds`, `getAssetsUsage`, `listAssetEntities`, `getAssetEntity` and paid `enhancePrompt`.
 - `SpendGuard` and `QuoteCheck`: the fail-closed spend guard with `BigDecimal` money (usable amount
   > 0, worst case `max(amountUsd, maxAmountUsd)`, optional ceiling).
 - `importFile(url[, token])`: `POST /api/v1/files/import` stores a remote weights file as an upload
@@ -59,7 +60,7 @@
 - `run(request, key)` without a ceiling, and the `createTask` / `run` overloads taking a retention
   `Duration` (no handler reads the header).
 - `SparkRayAssets.characters()`, `SparkRayAssets.usage()`, `AssetFilter.withEntityId` and the
-  types behind them (routes not in the contract); `SparkRayApiException.assetErrorReason()` and
+  types behind them (use the new client methods above); `SparkRayApiException.assetErrorReason()` and
   `AssetErrorReason`; the funding breakdown on `Balance` (`FundingOverview`, `FundingGrant`,
   `CreditFacility`).
 - `AcceptedTask.deadlineAt` (not sent by the API).

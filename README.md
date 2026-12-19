@@ -215,6 +215,13 @@ authoritative record.
 
 ## Uploads, assets, balance and usage
 
+Use `listModelIds()` for the bare model list and `getAssetsUsage()` for storage quota.
+Browse Cast with `listAssetEntities("character", cursor, 50)`, starting with a null cursor.
+Use `getAssetEntity(id).assets()` for ordered references. For a paid rewrite use
+`enhancePrompt(new EnhancePromptRequest(prompt, "text-to-image", "expand", "anime"), key)`.
+Before rewriting, check `GET /console/v1/catalog/prompt-enhance` and approve the current
+`maxCostUsd` reservation. Generation is a separate paid request.
+
 ```java
 UploadedFile file = client.uploadFile(Path.of("reference.png"));   // upload ticket, PUT, commit
 CreateTaskRequest edit = CreateTaskRequest.of("MODEL_ID_FROM_CATALOG",

@@ -15,6 +15,43 @@ import org.junit.jupiter.api.Test;
  * one more field". */
 class CatalogueTest {
 
+    @Test
+    void libraryV2AndModelIds() throws Exception {
+        try (StubServer server = new StubServer()
+                .on("/v1/models", (request, exchange) -> StubServer.respond(exchange, 200,
+                        "{\"object\":\"list\",\"data\":[{\"id\":\"model-1\"}]}"))
+                .onData("/api/v1/assets/usage", "{\"usage\":{\"bytes\":12}}")
+                .onData("/api/v1/assets/entities", "{\"items\":[],\"nextCursor\":\"next\"}")
+                .onData("/api/v1/assets/entities/", "{\"assets\":[{\"uri\":\"sparkray://a/ast_1\"}]}")) {
+            SparkRayClient client = server.client();
+            assertEquals("model-1", client.listModelIds().data().get(0).id());
+            assertEquals(12L, client.getAssetsUsage().usage().bytes());
+            assertEquals("next", client.listAssetEntities("character", "a+b", 3).nextCursor());
+            assertEquals("/api/v1/assets/entities?kind=character&cursor=a%2Bb&limit=3",
+                    server.first("/entities").path());
+            assertEquals("sparkray://a/ast_1", client.getAssetEntity("a/b").assets().get(0).uri());
+            assertEquals("/api/v1/assets/entities/a%2Fb", server.last("/entities").path());
+            assertThrows(IllegalArgumentException.class, () -> client.getAssetEntity(" "));
+        }
+    }
+
+    @Test
+    void paidEnhancementUsesTheTaskWireField() throws Exception {
+        try (StubServer server = new StubServer().onData("/api/v1/prompts/enhance",
+                "{\"prompt\":\"sunset\",\"costUsd\":\"0.001\",\"settled\":true}")) {
+            EnhancedPrompt result = server.client().enhancePrompt(
+                    new EnhancePromptRequest("sun", "text-to-image", "expand", "anime"), "rewrite-1");
+            assertEquals(new BigDecimal("0.001"), result.costUsd());
+            assertTrue(result.settled());
+            StubServer.Recorded call = server.first("/prompts/enhance");
+            assertEquals("POST", call.method());
+            assertEquals("rewrite-1", call.header("Idempotency-Key"));
+            assertTrue(call.body().contains("\"task\":\"text-to-image\""));
+            assertFalse(call.body().contains("taskType"));
+        }
+    }
+
+
     private static final String LIST = """
             {"total":1,"items":[{"model":"publisher/model-2.0/text-to-image","family":"publisher/model-2.0",
              "displayName":"Model 2.0","provider":"publisher","modality":"image","tasks":["text-to-image"],

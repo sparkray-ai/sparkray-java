@@ -1,7 +1,6 @@
 package ai.sparkray;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
@@ -107,9 +106,11 @@ class ContractDriftTest {
         for (String route : new String[] {"  /api/v1/assets:", "  /api/v1/assets/{assetId}:"}) {
             assertTrue(contract.contains("\n" + route + "\n"), "the contract has no " + route.trim() + " route");
         }
-        for (String removed : new String[] {"/api/v1/assets/usage", "/api/v1/assets/entities"}) {
-            assertFalse(contract.contains(removed), "the contract still lists " + removed);
+        for (String route : new String[] {"/api/v1/assets/usage", "/api/v1/assets/entities",
+                "/api/v1/assets/entities/{id}", "/v1/models"}) {
+            assertTrue(contract.contains("\n  " + route + ":\n    get:"), "missing GET " + route);
         }
+        assertTrue(contract.contains("\n  /api/v1/prompts/enhance:\n    post:"));
     }
 
     @Test

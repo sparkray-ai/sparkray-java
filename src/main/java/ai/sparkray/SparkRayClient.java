@@ -649,6 +649,56 @@ public final class SparkRayClient {
         return assets;
     }
 
+    /** Read the bare model list without downloading prices or schemas. */
+    public ModelIdList listModelIds() {
+        JsonNode list = exchange("GET", "/v1/models", null, Map.of(), true, requestTimeout, true, false);
+        if (!list.path("data").isArray()) {
+            throw new SparkRayProtocolException("the model list carried no data array", 200, null);
+        }
+        return toType(list, ModelIdList.class);
+    }
+
+    public AssetsUsage getAssetsUsage() {
+        return call("GET", "/assets/usage", null, Map.of(), true, requestTimeout, AssetsUsage.class);
+    }
+
+    public AssetEntityPage listAssetEntities() {
+        return listAssetEntities(null, null, null);
+    }
+
+    public AssetEntityPage listAssetEntities(String kind, String cursor, Integer limit) {
+        StringBuilder query = new StringBuilder();
+        Internal.appendParameter(query, "kind", kind);
+        Internal.appendParameter(query, "cursor", cursor);
+        Internal.appendParameter(query, "limit", limit == null ? null : limit.toString());
+        String path = "/assets/entities" + (query.length() == 0 ? "" : "?" + query);
+        return call("GET", path, null, Map.of(), true, requestTimeout, AssetEntityPage.class);
+    }
+
+    public AssetEntity getAssetEntity(String entityId) {
+        String id = Internal.requireIdentifier(entityId, "entityId");
+        if (id.equals(".") || id.equals("..")) {
+            throw new IllegalArgumentException("invalid entityId");
+        }
+        String path = "/assets/entities/" + Internal.encodePathSegment(id);
+        return call("GET", path, null, Map.of(), true, requestTimeout, AssetEntity.class);
+    }
+
+    public EnhancedPrompt enhancePrompt(String prompt) {
+        return enhancePrompt(new EnhancePromptRequest(prompt, null, null, null), null);
+    }
+
+    public EnhancedPrompt enhancePrompt(EnhancePromptRequest request) {
+        return enhancePrompt(request, null);
+    }
+
+    /** Paid rewrite. Reuse a key only for an unchanged request. */
+    public EnhancedPrompt enhancePrompt(EnhancePromptRequest request, String idempotencyKey) {
+        Objects.requireNonNull(request, "request");
+        return call("POST", "/prompts/enhance", request, idempotencyHeaders(idempotencyKey),
+                false, requestTimeout, EnhancedPrompt.class);
+    }
+
     // ── Catalogue ───────────────────────────────────────────────────────
 
     /**
