@@ -1,15 +1,20 @@
 package ai.sparkray;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -161,6 +166,56 @@ class TextStreamTest {
 
             assertEquals("", client.streamText(MODEL, INPUT, null).text(),
                     "a stream with only [DONE] is complete and empty");
+        }
+    }
+
+    @Test
+    @DisplayName("an oversized SSE line without a newline is rejected cleanly while keeping partial text")
+    void boundedSseLineLength() throws Exception {
+        String oversized = chunk("ok") + "data: " + "a".repeat(2048) + "\n\n";
+        try (StubServer server = answering(200, "text/event-stream", oversized)) {
+            SparkRayClient client = server.clientBuilder().streamMaxLineBytes(512).build();
+            SparkRayStreamException failed = assertThrows(SparkRayStreamException.class,
+                    () -> client.streamText(MODEL, INPUT, null));
+
+            assertEquals(SparkRayErrorKind.STREAM_ERROR, failed.kind());
+            assertEquals("ok", failed.partialText());
+            assertEquals("sr_stream", failed.taskId());
+            assertTrue(failed.getMessage().contains("512"), failed.getMessage());
+        }
+    }
+
+    @Test
+    @DisplayName("a stalled SSE stream aborts after the idle read timeout and preserves partial text")
+    void streamIdleReadTimeout() throws Exception {
+        CountDownLatch releaseServer = new CountDownLatch(1);
+        try (StubServer server = new StubServer().on("/api/v1/jobs/stream", (request, exchange) -> {
+            exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+            exchange.getResponseHeaders().add("X-SparkRay-Task-Id", "sr_idle");
+            exchange.sendResponseHeaders(200, 0);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(chunk("partial").getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                releaseServer.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } finally {
+                exchange.close();
+            }
+        })) {
+            SparkRayClient client = server.clientBuilder()
+                    .streamIdleTimeout(Duration.ofMillis(80))
+                    .build();
+
+            SparkRayStreamException timedOut = assertThrows(SparkRayStreamException.class,
+                    () -> client.streamText(MODEL, INPUT, null));
+
+            assertEquals(SparkRayErrorKind.STREAM_INTERRUPTED, timedOut.kind());
+            assertEquals("partial", timedOut.partialText());
+            assertEquals("sr_idle", timedOut.taskId());
+            assertInstanceOf(SparkRayTimeoutException.class, timedOut.getCause());
+        } finally {
+            releaseServer.countDown();
         }
     }
 }

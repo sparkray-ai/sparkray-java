@@ -1,9 +1,11 @@
 package ai.sparkray;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.net.URI;
+import java.net.http.HttpClient;
 import java.time.Duration;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -77,5 +79,18 @@ class ClientBuilderTest {
         assertEquals(Duration.ofMinutes(10), client.uploadTimeout());
         assertEquals(Duration.ofMinutes(21), client.waitTimeout());
         assertEquals(2, client.maxRetries());
+        assertEquals(Duration.ofSeconds(20), SparkRayClient.DEFAULT_MAX_POLL_INTERVAL);
+    }
+
+    @Test
+    @DisplayName("default clients reuse a shared HttpClient connection pool while custom clients stay isolated")
+    void sharedDefaultHttpClientReuse() {
+        SparkRayClient first = SparkRayClient.builder().apiKey("k1").build();
+        SparkRayClient second = SparkRayClient.builder().apiKey("k2").build();
+        assertSame(first.httpClient(), second.httpClient());
+
+        HttpClient custom = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();
+        SparkRayClient dedicated = SparkRayClient.builder().apiKey("k3").httpClient(custom).build();
+        assertSame(custom, dedicated.httpClient());
     }
 }

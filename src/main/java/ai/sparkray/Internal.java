@@ -159,7 +159,25 @@ final class Internal {
     }
 
     static long jitter(long millis) {
-        return Math.round(millis * (0.8d + ThreadLocalRandom.current().nextDouble() * 0.4d));
+        return jitter(millis, ThreadLocalRandom.current().nextDouble());
+    }
+
+    static long jitter(long millis, double unitRandom) {
+        return Math.round(millis * (0.8d + unitRandom * 0.4d));
+    }
+
+    static long pollJitter(long millis, double unitRandom) {
+        if (millis <= 0L) {
+            return millis;
+        }
+        return Math.max(1L, Math.round(millis * (0.75d + unitRandom * 0.5d)));
+    }
+
+    static long positiveJitter(long millis, double maxFraction, double unitRandom) {
+        if (millis <= 0L || maxFraction <= 0.0d) {
+            return millis;
+        }
+        return Math.round(millis * (1.0d + unitRandom * maxFraction));
     }
 
     static void sleep(long millis) {

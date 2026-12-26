@@ -12,13 +12,18 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sun.net.httpserver.HttpExchange;
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
@@ -578,6 +583,223 @@ class TaskLifecycleTest {
             assertThrows(NullPointerException.class, () -> client.run(request(), null));
             assertThrows(IllegalArgumentException.class, () -> client.run(request(), BigDecimal.ZERO));
             assertEquals(0, server.recorded().size());
+        }
+    }
+
+    // ── E-01 polling, Retry-After, jitter, custom intervals & poll hints ──
+
+    private static final class MutableClock extends Clock {
+        private final AtomicReference<Instant> current;
+
+        MutableClock(Instant start) {
+            this.current = new AtomicReference<>(start);
+        }
+
+        void advanceMillis(long millis) {
+            current.updateAndGet(now -> now.plusMillis(millis));
+        }
+
+        @Override
+        public java.time.ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(java.time.ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return current.get();
+        }
+    }
+
+    @Test
+    @DisplayName("waitForTerminal disables inner getTask retries (zero 3x amplification on 429/503)")
+    void waitZeroInnerRetryAmplification() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        List<Long> sleeps = new ArrayList<>();
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-26T10:00:00Z"));
+        try (StubServer server = new StubServer().on("/v1/tasks/", (request, exchange) -> {
+            int n = calls.incrementAndGet();
+            if (n == 1) {
+                StubServer.respond(exchange, 429, unifiedError("rate_limit_error", "rate_limit_exceeded", "slow down"));
+            } else if (n == 2) {
+                StubServer.respond(exchange, 503, unifiedError("api_error", "unavailable", "unavailable"));
+            } else {
+                StubServer.respond(exchange, 200, task("succeeded", true, null));
+            }
+        })) {
+            SparkRayClient client = SparkRayClient.builder()
+                    .apiKey("sk-sr-0123456789abcdef")
+                    .baseUrl(server.baseUrl())
+                    .maxRetries(2)
+                    .clock(clock)
+                    .randomSupplier(() -> 0.5d)
+                    .sleeper(ms -> {
+                        sleeps.add(ms);
+                        clock.advanceMillis(ms);
+                    })
+                    .build();
+
+            TaskRecord done = client.waitForTerminal("sr_1", Duration.ofMinutes(5));
+            assertTrue(done.succeeded());
+            assertEquals(3, calls.get(), "exactly 1 HTTP request per poll attempt (no 3x inner retry amplification)");
+            assertEquals(2, sleeps.size());
+        }
+    }
+
+    @Test
+    @DisplayName("waitForTerminal honors Retry-After (seconds and HTTP-date) with +0..25% positive jitter")
+    void waitHonorsRetryAfterWithPositiveJitter() throws Exception {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-26T10:00:00Z"));
+        AtomicInteger calls = new AtomicInteger();
+        List<Long> sleeps = new ArrayList<>();
+        String httpDate = DateTimeFormatter.RFC_1123_DATE_TIME
+                .withZone(ZoneOffset.UTC)
+                .format(clock.instant().plusSeconds(150 + 40));
+
+        try (StubServer server = new StubServer().on("/v1/tasks/", (request, exchange) -> {
+            int n = calls.incrementAndGet();
+            if (n == 1) {
+                respond(exchange, 429, unifiedError("rate_limit_error", "rate_limit_exceeded", "slow down"),
+                        Map.of("Retry-After", "120"));
+            } else if (n == 2) {
+                respond(exchange, 503, unifiedError("api_error", "unavailable", "unavailable"),
+                        Map.of("Retry-After", httpDate));
+            } else {
+                StubServer.respond(exchange, 200, task("succeeded", true, null));
+            }
+        })) {
+            SparkRayClient client = SparkRayClient.builder()
+                    .apiKey("sk-sr-0123456789abcdef")
+                    .baseUrl(server.baseUrl())
+                    .maxRetries(2)
+                    .clock(clock)
+                    .randomSupplier(() -> 1.0d) // +25% positive jitter
+                    .sleeper(ms -> {
+                        sleeps.add(ms);
+                        clock.advanceMillis(ms);
+                    })
+                    .build();
+
+            TaskRecord done = client.waitForTerminal("sr_1", Duration.ofMinutes(10));
+            assertTrue(done.succeeded());
+            assertEquals(3, calls.get());
+            assertEquals(List.of(150_000L, 50_000L), sleeps, "Retry-After 120s and HTTP-date 40s honored with +25% jitter");
+        }
+    }
+
+    @Test
+    @DisplayName("waitForTerminal backs off progressively 2s..20s, applies jitter after clamping, and honors custom intervals")
+    void waitProgressiveBackoffJitterAndCustomIntervals() throws Exception {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-26T10:00:00Z"));
+        AtomicInteger calls = new AtomicInteger();
+        List<Long> sleeps = new ArrayList<>();
+        try (StubServer server = new StubServer().on("/v1/tasks/", (request, exchange) -> {
+            int n = calls.incrementAndGet();
+            StubServer.respond(exchange, 200, n <= 8 ? task("running", false, null) : task("succeeded", true, null));
+        })) {
+            SparkRayClient client = SparkRayClient.builder()
+                    .apiKey("sk-sr-0123456789abcdef")
+                    .baseUrl(server.baseUrl())
+                    .clock(clock)
+                    .randomSupplier(() -> 0.5d)
+                    .sleeper(ms -> {
+                        sleeps.add(ms);
+                        clock.advanceMillis(ms);
+                    })
+                    .build();
+
+            TaskRecord done = client.waitForTerminal("sr_1", Duration.ofMinutes(10));
+            assertTrue(done.succeeded());
+            assertEquals(List.of(2000L, 3000L, 4500L, 6750L, 10125L, 15188L, 20000L, 20000L), sleeps);
+        }
+
+        // Non-clamped jitter at high attempt counts: random=0.0 -> 15000ms, random=1.0 -> 25000ms.
+        long[] lastDelays = new long[2];
+        double[] randoms = {0.0d, 1.0d};
+        for (int i = 0; i < 2; i++) {
+            MutableClock c = new MutableClock(Instant.parse("2026-12-26T10:00:00Z"));
+            AtomicInteger polls = new AtomicInteger();
+            List<Long> recorded = new ArrayList<>();
+            double r = randoms[i];
+            try (StubServer server = new StubServer().on("/v1/tasks/", (request, exchange) -> {
+                int n = polls.incrementAndGet();
+                StubServer.respond(exchange, 200, n <= 8 ? task("running", false, null) : task("succeeded", true, null));
+            })) {
+                SparkRayClient client = SparkRayClient.builder()
+                        .apiKey("sk-sr-0123456789abcdef")
+                        .baseUrl(server.baseUrl())
+                        .clock(c)
+                        .randomSupplier(() -> r)
+                        .sleeper(ms -> {
+                            recorded.add(ms);
+                            c.advanceMillis(ms);
+                        })
+                        .build();
+                client.waitForTerminal("sr_1", Duration.ofMinutes(10));
+                lastDelays[i] = recorded.get(recorded.size() - 1);
+            }
+        }
+        assertEquals(15_000L, lastDelays[0]);
+        assertEquals(25_000L, lastDelays[1]);
+
+        // Custom pollInterval(initial, max) is strictly honored.
+        MutableClock customClock = new MutableClock(Instant.parse("2026-12-26T10:00:00Z"));
+        AtomicInteger customPolls = new AtomicInteger();
+        List<Long> customSleeps = new ArrayList<>();
+        try (StubServer server = new StubServer().on("/v1/tasks/", (request, exchange) -> {
+            int n = customPolls.incrementAndGet();
+            StubServer.respond(exchange, 200, n <= 3 ? task("running", false, null) : task("succeeded", true, null));
+        })) {
+            SparkRayClient client = SparkRayClient.builder()
+                    .apiKey("sk-sr-0123456789abcdef")
+                    .baseUrl(server.baseUrl())
+                    .pollInterval(Duration.ofMillis(500), Duration.ofMillis(1000))
+                    .clock(customClock)
+                    .randomSupplier(() -> 0.5d)
+                    .sleeper(ms -> {
+                        customSleeps.add(ms);
+                        customClock.advanceMillis(ms);
+                    })
+                    .build();
+            client.waitForTerminal("sr_1", Duration.ofMinutes(1));
+            assertEquals(List.of(500L, 750L, 1000L), customSleeps);
+        }
+    }
+
+    @Test
+    @DisplayName("waitForTerminal honors X-SparkRay-Poll-After-Ms clamped to 500ms..30s with jitter")
+    void waitHonorsPollAfterHintHeader() throws Exception {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-26T10:00:00Z"));
+        AtomicInteger calls = new AtomicInteger();
+        List<Long> sleeps = new ArrayList<>();
+        String[] hints = {"100", "8000", "99999", "invalid"};
+        try (StubServer server = new StubServer().on("/v1/tasks/", (request, exchange) -> {
+            int n = calls.incrementAndGet();
+            if (n <= hints.length) {
+                respond(exchange, 200, task("running", false, null),
+                        Map.of("X-SparkRay-Poll-After-Ms", hints[n - 1]));
+            } else {
+                StubServer.respond(exchange, 200, task("succeeded", true, null));
+            }
+        })) {
+            SparkRayClient client = SparkRayClient.builder()
+                    .apiKey("sk-sr-0123456789abcdef")
+                    .baseUrl(server.baseUrl())
+                    .clock(clock)
+                    .randomSupplier(() -> 1.0d) // +15% on hint, +25% on fallback
+                    .sleeper(ms -> {
+                        sleeps.add(ms);
+                        clock.advanceMillis(ms);
+                    })
+                    .build();
+
+            TaskRecord done = client.waitForTerminal("sr_1", Duration.ofMinutes(10));
+            assertTrue(done.succeeded());
+            assertEquals(List.of(575L, 9200L, 34500L, 8438L), sleeps);
         }
     }
 }
