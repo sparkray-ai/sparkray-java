@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1 — 2026-12-26
+
+### Fixed
+- Replace ambiguous `page(null)` varargs call in `AssetLibraryTest.shortRetryAfterIsStillRetried` with `page()` so `mvn -B verify` compiles cleanly under `-Xlint:all -Werror`.
+
 ## 0.2.0 — 2026-12-26
 
 ### Added

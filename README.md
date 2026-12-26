@@ -26,13 +26,13 @@ cd sparkray-java
 mvn -B install
 ```
 
-Then depend on it (Gradle: `mavenLocal()` and `implementation("ai.sparkray:sparkray-java:0.2.0")`):
+Then depend on it (Gradle: `mavenLocal()` and `implementation("ai.sparkray:sparkray-java:0.2.1")`):
 
 ```xml
 <dependency>
   <groupId>ai.sparkray</groupId>
   <artifactId>sparkray-java</artifactId>
-  <version>0.2.0</version>
+  <version>0.2.1</version>
 </dependency>
 ```
 

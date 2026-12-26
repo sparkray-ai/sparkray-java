@@ -549,7 +549,7 @@ class AssetLibraryTest {
     @DisplayName("a 429 with a short Retry-After is still retried as before")
     void shortRetryAfterIsStillRetried() throws Exception {
         Reply limited = new Reply(429, failure(429, null), Map.of("Retry-After", "0"));
-        try (StubServer server = scripted(limited, Reply.ok(page(null)))) {
+        try (StubServer server = scripted(limited, Reply.ok(page()))) {
             server.client().assets().list();
 
             assertEquals(2, server.recorded().size());
