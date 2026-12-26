@@ -61,6 +61,8 @@ class ClientBuilderTest {
 
         assertThrows(IllegalArgumentException.class, () -> builder.requestTimeout(Duration.ZERO));
         assertThrows(IllegalArgumentException.class, () -> builder.uploadTimeout(Duration.ofSeconds(-1)));
+        assertThrows(IllegalArgumentException.class, () -> builder.streamIdleTimeout(Duration.ofSeconds(-1)));
+        assertEquals(Duration.ZERO, builder.streamIdleTimeout(Duration.ZERO).build().streamIdleTimeout());
         assertThrows(IllegalArgumentException.class, () -> builder.maxRetries(-1));
         assertThrows(IllegalArgumentException.class, () -> builder.maxRetries(6));
         assertThrows(IllegalArgumentException.class,
@@ -78,6 +80,8 @@ class ClientBuilderTest {
         assertEquals(Duration.ofSeconds(30), client.requestTimeout());
         assertEquals(Duration.ofMinutes(10), client.uploadTimeout());
         assertEquals(Duration.ofMinutes(21), client.waitTimeout());
+        assertEquals(Duration.ofMinutes(5), client.streamIdleTimeout());
+        assertEquals(Duration.ofMinutes(5), SparkRayClient.DEFAULT_STREAM_IDLE_TIMEOUT);
         assertEquals(2, client.maxRetries());
         assertEquals(Duration.ofSeconds(20), SparkRayClient.DEFAULT_MAX_POLL_INTERVAL);
     }

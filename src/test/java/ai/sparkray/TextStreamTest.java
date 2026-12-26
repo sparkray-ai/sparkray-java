@@ -218,4 +218,34 @@ class TextStreamTest {
             releaseServer.countDown();
         }
     }
+
+    @Test
+    @DisplayName("a stream pausing longer than requestTimeout succeeds when within streamIdleTimeout")
+    void reasoningPauseLongerThanRequestTimeoutSucceeds() throws Exception {
+        try (StubServer server = new StubServer().on("/api/v1/jobs/stream", (request, exchange) -> {
+            exchange.getResponseHeaders().add("Content-Type", "text/event-stream");
+            exchange.getResponseHeaders().add("X-SparkRay-Task-Id", "sr_reason");
+            exchange.sendResponseHeaders(200, 0);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write(chunk("think").getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                Thread.sleep(90);
+                out.write((chunk("ing") + "data: [DONE]\n\n").getBytes(StandardCharsets.UTF_8));
+                out.flush();
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            } finally {
+                exchange.close();
+            }
+        })) {
+            // Short requestTimeout (30ms), default streamIdleTimeout (5m): reasoning pause must not abort!
+            SparkRayClient client = server.clientBuilder()
+                    .requestTimeout(Duration.ofMillis(30))
+                    .build();
+
+            StreamedText answer = client.streamText(MODEL, INPUT, null);
+            assertEquals("thinking", answer.text());
+            assertEquals("sr_reason", answer.taskId());
+        }
+    }
 }

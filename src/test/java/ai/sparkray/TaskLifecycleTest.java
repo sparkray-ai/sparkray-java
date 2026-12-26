@@ -802,4 +802,123 @@ class TaskLifecycleTest {
             assertEquals(List.of(575L, 9200L, 34500L, 8438L), sleeps);
         }
     }
+
+    @Test
+    @DisplayName("explicit pollInterval ignores X-SparkRay-Poll-After-Ms while still obeying Retry-After")
+    void explicitPollIntervalIgnoresHintButHonorsRetryAfter() throws Exception {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-26T10:00:00Z"));
+        AtomicInteger calls = new AtomicInteger();
+        List<Long> sleeps = new ArrayList<>();
+        try (StubServer server = new StubServer().on("/v1/tasks/", (request, exchange) -> {
+            int n = calls.incrementAndGet();
+            if (n == 1) {
+                respond(exchange, 200, task("running", false, null),
+                        Map.of("X-SparkRay-Poll-After-Ms", "12000"));
+            } else if (n == 2) {
+                respond(exchange, 429, unifiedError("rate_limit_error", "rate_limit_exceeded", "slow down"),
+                        Map.of("Retry-After", "5"));
+            } else {
+                StubServer.respond(exchange, 200, task("succeeded", true, null));
+            }
+        })) {
+            SparkRayClient client = SparkRayClient.builder()
+                    .apiKey("sk-sr-0123456789abcdef")
+                    .baseUrl(server.baseUrl())
+                    .pollInterval(Duration.ofMillis(500), Duration.ofMillis(1000))
+                    .clock(clock)
+                    .randomSupplier(() -> 1.0d)
+                    .sleeper(ms -> {
+                        sleeps.add(ms);
+                        clock.advanceMillis(ms);
+                    })
+                    .build();
+
+            TaskRecord done = client.waitForTerminal("sr_1", Duration.ofMinutes(1));
+            assertTrue(done.succeeded());
+            // Poll 1 ignores 12s hint: 500ms * 1.25 = 625ms. Poll 2 obeys 429 Retry-After: 5s * 1.25 = 6250ms.
+            assertEquals(List.of(625L, 6250L), sleeps);
+        }
+    }
+
+    @Test
+    @DisplayName("waitForTerminal polls through transient HTML 502/503/504 pages honoring Retry-After")
+    void waitPollsThroughTransientHtmlGatewayErrors() throws Exception {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-26T10:00:00Z"));
+        AtomicInteger calls = new AtomicInteger();
+        List<Long> sleeps = new ArrayList<>();
+        try (StubServer server = new StubServer().on("/v1/tasks/", (request, exchange) -> {
+            int n = calls.incrementAndGet();
+            if (n == 1) {
+                respond(exchange, 502, "<html><body>Bad Gateway</body></html>",
+                        Map.of("Content-Type", "text/html"));
+            } else if (n == 2) {
+                respond(exchange, 503, "<html><body>Service Unavailable</body></html>",
+                        Map.of("Content-Type", "text/html", "Retry-After", "30"));
+            } else {
+                StubServer.respond(exchange, 200, task("succeeded", true, null));
+            }
+        })) {
+            SparkRayClient client = SparkRayClient.builder()
+                    .apiKey("sk-sr-0123456789abcdef")
+                    .baseUrl(server.baseUrl())
+                    .maxRetries(2)
+                    .clock(clock)
+                    .randomSupplier(() -> 1.0d)
+                    .sleeper(ms -> {
+                        sleeps.add(ms);
+                        clock.advanceMillis(ms);
+                    })
+                    .build();
+
+            TaskRecord done = client.waitForTerminal("sr_html", Duration.ofMinutes(5));
+            assertTrue(done.succeeded());
+            assertEquals(3, calls.get());
+            assertEquals(37_500L, sleeps.get(1), "503 HTML Retry-After: 30 must be honored with +25% jitter");
+        }
+
+        // Non-retryable HTML 200 (e.g. captive portal) still fails fast with SparkRayProtocolException.
+        try (StubServer server = new StubServer().on("/v1/tasks/", (request, exchange) ->
+                respond(exchange, 200, "<html>captive portal</html>", Map.of("Content-Type", "text/html")))) {
+            assertThrows(SparkRayProtocolException.class,
+                    () -> server.client().waitForTerminal("sr_portal", Duration.ofSeconds(10)));
+            assertEquals(1, server.recorded().size());
+        }
+    }
+
+    @Test
+    @DisplayName("huge Retry-After and X-SparkRay-Poll-After-Ms values clamp safely without overflow")
+    void hugeHeadersClampWithoutOverflow() throws Exception {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-26T10:00:00Z"));
+        AtomicInteger calls = new AtomicInteger();
+        List<Long> sleeps = new ArrayList<>();
+        try (StubServer server = new StubServer().on("/v1/tasks/", (request, exchange) -> {
+            int n = calls.incrementAndGet();
+            if (n == 1) {
+                respond(exchange, 200, task("running", false, null),
+                        Map.of("X-SparkRay-Poll-After-Ms", "99999999999999999999"));
+            } else if (n == 2) {
+                respond(exchange, 429, unifiedError("rate_limit_error", "rate_limit_exceeded", "slow down"),
+                        Map.of("Retry-After", "99999999999999999999"));
+            } else {
+                StubServer.respond(exchange, 200, task("succeeded", true, null));
+            }
+        })) {
+            SparkRayClient client = SparkRayClient.builder()
+                    .apiKey("sk-sr-0123456789abcdef")
+                    .baseUrl(server.baseUrl())
+                    .clock(clock)
+                    .randomSupplier(() -> 0.0d)
+                    .sleeper(ms -> {
+                        sleeps.add(ms);
+                        clock.advanceMillis(ms);
+                    })
+                    .build();
+
+            assertThrows(SparkRayWaitTimeoutException.class,
+                    () -> client.waitForTerminal("sr_huge", Duration.ofSeconds(60)));
+            // Poll 1: huge poll hint clamped to 30_000ms (with random=0 -> 30_000ms).
+            // Poll 2: huge Retry-After clamped cleanly and bounded by remaining 30_000ms budget without overflow.
+            assertEquals(List.of(30_000L, 30_000L), sleeps);
+        }
+    }
 }

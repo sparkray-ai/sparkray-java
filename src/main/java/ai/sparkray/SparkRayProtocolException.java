@@ -1,5 +1,8 @@
 package ai.sparkray;
 
+import java.time.Duration;
+import java.util.Optional;
+
 /**
  * A response arrived but did not match the contract: not JSON, not the
  * {@code {code,msg,data,request_id}} envelope, or a {@code data} payload that could not be
@@ -18,14 +21,21 @@ public final class SparkRayProtocolException extends SparkRayException {
      */
     private final int httpStatus;
 
+    private final transient Duration retryAfter;
+
     /**
      * @param message    what was expected and what arrived
      * @param httpStatus status of the offending response, or 0 when unknown
      * @param cause      the parse failure, when there was one
      */
     public SparkRayProtocolException(String message, int httpStatus, Throwable cause) {
+        this(message, httpStatus, cause, null);
+    }
+
+    SparkRayProtocolException(String message, int httpStatus, Throwable cause, Duration retryAfter) {
         super(message, cause);
         this.httpStatus = httpStatus;
+        this.retryAfter = retryAfter;
     }
 
     /**
@@ -35,6 +45,10 @@ public final class SparkRayProtocolException extends SparkRayException {
      */
     public int httpStatus() {
         return httpStatus;
+    }
+
+    Optional<Duration> retryAfter() {
+        return Optional.ofNullable(retryAfter);
     }
 
     /**

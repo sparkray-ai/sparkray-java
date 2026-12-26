@@ -31,9 +31,9 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -113,6 +113,14 @@ public final class SparkRayClient {
     public static final Duration DEFAULT_REQUEST_TIMEOUT = Duration.ofSeconds(30);
 
     /**
+     * Default idle budget for {@link #streamText(String, Map, Consumer)}, covering both the wait
+     * for response headers and the gap between consecutive SSE events: 5 minutes, so reasoning
+     * models that pause longer than {@link #DEFAULT_REQUEST_TIMEOUT} before emitting tokens are not
+     * cut off mid-stream.
+     */
+    public static final Duration DEFAULT_STREAM_IDLE_TIMEOUT = Duration.ofMinutes(5);
+
+    /**
      * Default budget for the leg that moves upload bytes.
      *
      * <p>Deliberately far longer than {@link #DEFAULT_REQUEST_TIMEOUT}: an upload may be up to
@@ -149,6 +157,8 @@ public final class SparkRayClient {
 
     private static final long MIN_POLL_AFTER_HINT_MILLIS = 500L;
     private static final long MAX_POLL_AFTER_HINT_MILLIS = 30_000L;
+    private static final long MAX_PARSED_RETRY_AFTER_SECONDS = 365L * 24L * 3600L;
+    private static final Duration MAX_PARSED_RETRY_AFTER = Duration.ofSeconds(MAX_PARSED_RETRY_AFTER_SECONDS);
 
     /**
      * The smallest remaining budget that still justifies one more poll.
@@ -219,12 +229,19 @@ public final class SparkRayClient {
     }
 
     // Shared daemon scheduler guarding per-read SSE idle timeouts without holding the JVM open.
-    private static final ScheduledExecutorService STREAM_IDLE_SCHEDULER =
-            Executors.newSingleThreadScheduledExecutor(runnable -> {
-                Thread thread = new Thread(runnable, "sparkray-stream-idle");
-                thread.setDaemon(true);
-                return thread;
-            });
+    // Remove-on-cancel ensures cancelled per-line timers unlink immediately instead of retaining
+    // references to completed stream handles until their deadline expires.
+    private static final ScheduledExecutorService STREAM_IDLE_SCHEDULER = createStreamIdleScheduler();
+
+    private static ScheduledExecutorService createStreamIdleScheduler() {
+        ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1, runnable -> {
+            Thread thread = new Thread(runnable, "sparkray-stream-idle");
+            thread.setDaemon(true);
+            return thread;
+        });
+        executor.setRemoveOnCancelPolicy(true);
+        return executor;
+    }
 
     /**
      * The client version, as reported in {@code User-Agent}.
@@ -290,6 +307,7 @@ public final class SparkRayClient {
     private final boolean waitTimeoutConfigured;
     private final Duration initialPollInterval;
     private final Duration maxPollInterval;
+    private final boolean pollIntervalConfigured;
     private final Duration retryBaseDelay;
     private final Duration maxRetryDelay;
     private final int maxRetries;
@@ -314,6 +332,7 @@ public final class SparkRayClient {
         this.waitTimeoutConfigured = builder.waitTimeoutConfigured;
         this.initialPollInterval = builder.initialPollInterval;
         this.maxPollInterval = builder.maxPollInterval;
+        this.pollIntervalConfigured = builder.pollIntervalConfigured;
         this.retryBaseDelay = builder.retryBaseDelay;
         this.maxRetryDelay = builder.maxRetryDelay;
         this.maxRetries = builder.maxRetries;
@@ -369,6 +388,7 @@ public final class SparkRayClient {
         private boolean waitTimeoutConfigured;
         private Duration initialPollInterval = DEFAULT_INITIAL_POLL_INTERVAL;
         private Duration maxPollInterval = DEFAULT_MAX_POLL_INTERVAL;
+        private boolean pollIntervalConfigured;
         private Duration retryBaseDelay = DEFAULT_RETRY_BASE_DELAY;
         private Duration maxRetryDelay = DEFAULT_MAX_RETRY_DELAY;
         private int maxRetries = DEFAULT_MAX_RETRIES;
@@ -379,7 +399,7 @@ public final class SparkRayClient {
         private DoubleSupplier random = () -> ThreadLocalRandom.current().nextDouble();
         private LongConsumer sleeper = Internal::sleep;
         private long streamMaxLineBytes = MAX_RESPONSE_BYTES;
-        private Duration streamIdleTimeout;
+        private Duration streamIdleTimeout = DEFAULT_STREAM_IDLE_TIMEOUT;
 
         private Builder() {
         }
@@ -523,6 +543,29 @@ public final class SparkRayClient {
             }
             this.initialPollInterval = initial;
             this.maxPollInterval = max;
+            this.pollIntervalConfigured = true;
+            return this;
+        }
+
+        /**
+         * Sets the idle budget for {@link SparkRayClient#streamText(String, Map, Consumer)},
+         * covering both the wait for response headers and the gap between consecutive SSE lines.
+         *
+         * <p>Pass {@link Duration#ZERO} to disable the idle timeout and wait without a per-read
+         * cutoff for slow reasoning streams.
+         *
+         * @param streamIdleTimeout a non-negative duration; {@link Duration#ZERO} disables the
+         *                          idle timeout
+         * @return this builder
+         * @throws NullPointerException     when {@code streamIdleTimeout} is null
+         * @throws IllegalArgumentException when {@code streamIdleTimeout} is negative
+         */
+        public Builder streamIdleTimeout(Duration streamIdleTimeout) {
+            Objects.requireNonNull(streamIdleTimeout, "streamIdleTimeout");
+            if (streamIdleTimeout.isNegative()) {
+                throw new IllegalArgumentException("streamIdleTimeout must not be negative");
+            }
+            this.streamIdleTimeout = streamIdleTimeout;
             return this;
         }
 
@@ -640,11 +683,6 @@ public final class SparkRayClient {
             return this;
         }
 
-        Builder streamIdleTimeout(Duration timeout) {
-            this.streamIdleTimeout = Internal.requirePositive(timeout, "streamIdleTimeout");
-            return this;
-        }
-
         /**
          * Builds the client.
          *
@@ -694,6 +732,16 @@ public final class SparkRayClient {
      */
     public Duration waitTimeout() {
         return waitTimeout;
+    }
+
+    /**
+     * The idle budget for {@link #streamText(String, Map, Consumer)}, or {@link Duration#ZERO}
+     * when the idle timeout is disabled.
+     *
+     * @return the configured stream idle budget
+     */
+    public Duration streamIdleTimeout() {
+        return streamIdleTimeout;
     }
 
     /**
@@ -1228,6 +1276,16 @@ public final class SparkRayClient {
                 failedAttempt = true;
                 consecutiveErrors++;
                 retryAfter = rejected.retryAfter().orElse(null);
+            } catch (SparkRayProtocolException malformed) {
+                // A gateway or CDN HTML 429/502/503/504 page during polling is transient: keep
+                // polling within the wait budget and honor Retry-After if present.
+                if (!SparkRayApiException.RETRYABLE_HTTP_STATUS.contains(malformed.httpStatus())) {
+                    throw malformed;
+                }
+                polled = null;
+                failedAttempt = true;
+                consecutiveErrors++;
+                retryAfter = malformed.retryAfter().orElse(null);
             }
             Long pollAfterMillis = null;
             if (polled != null) {
@@ -1259,11 +1317,11 @@ public final class SparkRayClient {
                     errBase = ceilingMillis;
                 }
                 long errDelay = Internal.pollJitter(errBase, random.getAsDouble());
-                long retryAfterMillis = (retryAfter != null && !retryAfter.isZero() && !retryAfter.isNegative())
-                        ? Internal.positiveJitter(retryAfter.toMillis(), 0.25d, random.getAsDouble())
+                long retryAfterMillis = safeRetryAfterMillis(retryAfter) > 0L
+                        ? Internal.positiveJitter(safeRetryAfterMillis(retryAfter), 0.25d, random.getAsDouble())
                         : 0L;
                 delayMillis = Math.max(Math.max(pollDelay, errDelay), retryAfterMillis);
-            } else if (pollAfterMillis != null) {
+            } else if (!pollIntervalConfigured && pollAfterMillis != null) {
                 delayMillis = Internal.positiveJitter(pollAfterMillis, 0.15d, random.getAsDouble());
             } else {
                 delayMillis = Internal.pollJitter(intervalMillis, random.getAsDouble());
@@ -1737,21 +1795,23 @@ public final class SparkRayClient {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("model", Internal.requireText(model, "model"));
         body.put("input", Objects.requireNonNull(input, "input"));
-        HttpRequest request = HttpRequest.newBuilder(URI.create(baseUrl + "/jobs/stream"))
-                .timeout(requestTimeout)
+        HttpRequest.Builder requestBuilder = HttpRequest.newBuilder(URI.create(baseUrl + "/jobs/stream"))
                 .header("Accept", "text/event-stream")
                 .header("Accept-Language", errorLanguage)
                 .header("Authorization", "Bearer " + apiKey)
                 .header("User-Agent", USER_AGENT)
                 .header("Content-Type", "application/json")
-                .POST(HttpRequest.BodyPublishers.ofString(serialize(body), StandardCharsets.UTF_8))
-                .build();
+                .POST(HttpRequest.BodyPublishers.ofString(serialize(body), StandardCharsets.UTF_8));
+        if (!streamIdleTimeout.isZero()) {
+            requestBuilder.timeout(streamIdleTimeout);
+        }
+        HttpRequest request = requestBuilder.build();
 
         HttpResponse<InputStream> response;
         try {
             response = http.send(request, HttpResponse.BodyHandlers.ofInputStream());
         } catch (HttpTimeoutException timedOut) {
-            throw new SparkRayTimeoutException(requestTimeout);
+            throw new SparkRayTimeoutException(streamIdleTimeout);
         } catch (IOException failure) {
             throw new SparkRayTransportException("the stream request failed", failure);
         } catch (InterruptedException interrupted) {
@@ -1776,14 +1836,15 @@ public final class SparkRayClient {
 
         StringBuilder text = new StringBuilder();
         boolean done = false;
-        Duration idleBudget = streamIdleTimeout != null ? streamIdleTimeout : requestTimeout;
-        long idleMillis = Math.max(1L, idleBudget.toMillis());
+        Duration idleBudget = streamIdleTimeout;
+        boolean enforceIdleTimeout = !idleBudget.isZero();
+        long idleMillis = enforceIdleTimeout ? Math.max(1L, idleBudget.toMillis()) : 0L;
         AtomicBoolean idleTimedOut = new AtomicBoolean(false);
         InputStream abortableBody = response.body();
         try (InputStream bodyStream = abortableBody) {
             BoundedLineReader reader = new BoundedLineReader(bodyStream, streamMaxLineBytes);
             while (true) {
-                ScheduledFuture<?> idleGuard = reader.hasBufferedLine() ? null
+                ScheduledFuture<?> idleGuard = (!enforceIdleTimeout || reader.hasBufferedLine()) ? null
                         : STREAM_IDLE_SCHEDULER.schedule(() -> {
                             idleTimedOut.set(true);
                             try {
@@ -2026,8 +2087,13 @@ public final class SparkRayClient {
             if (!Double.isFinite(ms) || ms <= 0.0d) {
                 return null;
             }
-            long rounded = Math.round(ms);
-            return Math.min(MAX_POLL_AFTER_HINT_MILLIS, Math.max(MIN_POLL_AFTER_HINT_MILLIS, rounded));
+            if (ms <= MIN_POLL_AFTER_HINT_MILLIS) {
+                return MIN_POLL_AFTER_HINT_MILLIS;
+            }
+            if (ms >= MAX_POLL_AFTER_HINT_MILLIS) {
+                return MAX_POLL_AFTER_HINT_MILLIS;
+            }
+            return Math.round(ms);
         } catch (NumberFormatException invalid) {
             return null;
         }
@@ -2109,6 +2175,7 @@ public final class SparkRayClient {
             }
 
             int status = response.statusCode();
+            Duration responseRetryAfter = retryAfterOf(response);
             JsonNode parsed;
             SparkRayProtocolException unreadable = null;
             try {
@@ -2116,11 +2183,12 @@ public final class SparkRayClient {
                 if (parsed == null || !parsed.isObject()) {
                     unreadable = new SparkRayProtocolException(unified ? "the response body was not a JSON object"
                             : "the response body was not the documented {code,msg,data,request_id} envelope",
-                            status, null);
+                            status, null, responseRetryAfter);
                 }
             } catch (JsonProcessingException malformed) {
                 parsed = null;
-                unreadable = new SparkRayProtocolException("the response body was not JSON", status, malformed);
+                unreadable = new SparkRayProtocolException("the response body was not JSON", status, malformed,
+                        responseRetryAfter);
             }
             if (unreadable != null) {
                 // An empty or unreadable body behind a 429 / 5xx is an ambiguous outcome: retry it
@@ -2129,7 +2197,7 @@ public final class SparkRayClient {
                         && SparkRayApiException.RETRYABLE_HTTP_STATUS.contains(status)) {
                     lastFailure = unreadable;
                     logRetry(method, path, "an unreadable body behind HTTP " + status, attempt);
-                    backOff(attempt, retryAfterOf(response), deadline);
+                    backOff(attempt, responseRetryAfter, deadline);
                     continue;
                 }
                 throw unreadable;
@@ -2237,13 +2305,26 @@ public final class SparkRayClient {
             return null;
         }
         String value = header.get().trim();
+        if (value.isEmpty()) {
+            return null;
+        }
         try {
-            return Duration.ofSeconds(Math.max(0L, Long.parseLong(value)));
+            long seconds = Long.parseLong(value);
+            if (seconds <= 0L) {
+                return Duration.ZERO;
+            }
+            return Duration.ofSeconds(Math.min(seconds, MAX_PARSED_RETRY_AFTER_SECONDS));
         } catch (NumberFormatException notInteger) {
             try {
                 double seconds = Double.parseDouble(value);
                 if (Double.isFinite(seconds)) {
-                    return seconds <= 0.0d ? Duration.ZERO : Duration.ofMillis(Math.round(seconds * 1000.0d));
+                    if (seconds <= 0.0d) {
+                        return Duration.ZERO;
+                    }
+                    if (seconds >= MAX_PARSED_RETRY_AFTER_SECONDS) {
+                        return MAX_PARSED_RETRY_AFTER;
+                    }
+                    return Duration.ofMillis(Math.round(seconds * 1000.0d));
                 }
             } catch (NumberFormatException notDecimal) {
                 // Fall through to HTTP-date parsing.
@@ -2252,11 +2333,22 @@ public final class SparkRayClient {
             try {
                 Duration delay = Duration.between(clock.instant(),
                         Instant.from(DateTimeFormatter.RFC_1123_DATE_TIME.parse(value)));
-                return delay.isNegative() ? Duration.ZERO : delay;
+                if (delay.isNegative()) {
+                    return Duration.ZERO;
+                }
+                return delay.compareTo(MAX_PARSED_RETRY_AFTER) > 0 ? MAX_PARSED_RETRY_AFTER : delay;
             } catch (DateTimeException notADate) {
                 return null;
             }
         }
+    }
+
+    private static long safeRetryAfterMillis(Duration retryAfter) {
+        if (retryAfter == null || retryAfter.isZero() || retryAfter.isNegative()) {
+            return 0L;
+        }
+        Duration clamped = retryAfter.compareTo(MAX_PARSED_RETRY_AFTER) > 0 ? MAX_PARSED_RETRY_AFTER : retryAfter;
+        return clamped.toMillis();
     }
 
     // A failure envelope may carry data: {"reason": "<code>"}. Any non-empty string is passed
@@ -2282,8 +2374,9 @@ public final class SparkRayClient {
         long exponential = Math.min(retryBaseDelay.toMillis() << Math.min(attempt, 16), maxRetryDelay.toMillis());
         // The server's own delay wins with +0..25% positive jitter so synchronized clients do not
         // wake in lockstep.
-        long retryAfterMillis = (retryAfter != null && !retryAfter.isZero() && !retryAfter.isNegative())
-                ? Internal.positiveJitter(retryAfter.toMillis(), 0.25d, random.getAsDouble())
+        long baseRetryAfterMillis = safeRetryAfterMillis(retryAfter);
+        long retryAfterMillis = baseRetryAfterMillis > 0L
+                ? Internal.positiveJitter(baseRetryAfterMillis, 0.25d, random.getAsDouble())
                 : 0L;
         long delay = Math.max(Internal.jitter(exponential, random.getAsDouble()), retryAfterMillis);
         long remaining = Duration.between(clock.instant(), deadline).toMillis();
