@@ -1,8 +1,10 @@
 # Changelog
 
-## 0.2.0 — Unreleased
+## 0.2.0 — 2026-12-26
 
 ### Added
+- `DEFAULT_STREAM_IDLE_TIMEOUT` (5 m) and `Builder.streamIdleTimeout(Duration)` with bounded SSE line-length enforcement in `streamText`.
+- Shared lazily initialized default `HttpClient` connection pool reused across default client instances.
 - `listModelIds`, `getAssetsUsage`, `listAssetEntities`, `getAssetEntity` and paid `enhancePrompt`.
 - `SpendGuard` and `QuoteCheck`: the fail-closed spend guard with `BigDecimal` money (usable amount
   > 0, worst case `max(amountUsd, maxAmountUsd)`, optional ceiling).
@@ -35,8 +37,11 @@
   reused by the client's own retries. Keys may be up to 255 characters.
 - Retries: 2 by default; 42901 / "too many active tasks" and any `Retry-After` above 60 s are
   surfaced at once; 408 is no longer retried. A 5xx with an empty or unreadable body is retried.
-- `waitForTerminal` defaults to the task's `deadlineAt` plus 60 s, polls at most every 5 s, keeps
-  polling through `review_pending` and transient poll failures.
+- `waitForTerminal` defaults to the task's `deadlineAt` plus 60 s, disables nested `getTask` retries,
+  backs off progressively up to 20 s with post-clamp ±25% jitter, honors `Retry-After` (seconds and
+  HTTP-date, +0..25% jitter) and `X-SparkRay-Poll-After-Ms` hints (while honoring explicit
+  `Builder.pollInterval`), keeps polling through `review_pending` and transient poll failures
+  (including HTML 429/5xx gateway responses), and clamps huge numeric wait headers safely.
 - `Balance` is `balance`, `available`, `held`, `currency`.
 - `CallbackSignatureVerifier` implements the contract scheme: `X-SparkRay-Signature: v1=<hex>`
   HMAC-SHA256 over `"<timestamp>.<raw body>"`, `X-SparkRay-Previous-Signature`, 300 s tolerance.
