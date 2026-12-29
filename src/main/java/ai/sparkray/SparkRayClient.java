@@ -1831,7 +1831,7 @@ public final class SparkRayClient {
             } catch (IOException failure) {
                 throw new SparkRayTransportException("the stream's error response could not be read", failure);
             }
-            throw streamRefusal(status, contentType, raw, headerRequestId, retryAfterOf(response));
+            throw streamRefusal(status, redact(contentType), raw, headerRequestId, retryAfterOf(response));
         }
 
         StringBuilder text = new StringBuilder();
@@ -1888,16 +1888,19 @@ public final class SparkRayClient {
                     throw new SparkRayStreamException("a stream event was not JSON", SparkRayErrorKind.STREAM_ERROR,
                             text.toString(), taskId, malformed);
                 }
-                JsonNode error = chunk == null ? null : chunk.get("error");
+                if (chunk == null || !chunk.isObject()) {
+                    throw new SparkRayStreamException("a stream event was not a JSON object",
+                            SparkRayErrorKind.STREAM_ERROR, text.toString(), taskId, null);
+                }
+                JsonNode error = chunk.get("error");
                 if (error != null && !error.isNull()) {
                     String message = error.isObject() ? error.path("message").asText("") : error.asText("");
                     throw new SparkRayStreamException(message.isEmpty() ? "the stream reported an error"
-                            : "the stream reported an error: " + message, SparkRayErrorKind.STREAM_ERROR,
+                            : "the stream reported an error: " + redact(message), SparkRayErrorKind.STREAM_ERROR,
                             text.toString(), taskId, null);
                 }
-                JsonNode content = chunk == null ? null
-                        : chunk.path("choices").path(0).path("delta").path("content");
-                if (content != null && content.isTextual() && !content.asText().isEmpty()) {
+                JsonNode content = chunk.path("choices").path(0).path("delta").path("content");
+                if (content.isTextual() && !content.asText().isEmpty()) {
                     String piece = content.asText();
                     text.append(piece);
                     if (onText != null) {
@@ -2040,7 +2043,7 @@ public final class SparkRayClient {
         JsonNode error = parsed.get("error");
         if (error != null && error.isObject()) {
             String message = error.path("message").asText("");
-            return new SparkRayApiException(message.isEmpty() ? "the stream request failed with HTTP " + status : message,
+            return apiFailure(message.isEmpty() ? "the stream request failed with HTTP " + status : message,
                     status, 0, headerRequestId, retryAfter, null, textOrNull(error.get("type")),
                     textOrNull(error.get("code")), false);
         }
@@ -2051,7 +2054,7 @@ public final class SparkRayClient {
                     status, null);
         }
         String requestId = parsed.path("request_id").asText("");
-        return new SparkRayApiException(parsed.path("msg").asText("the stream request failed with HTTP " + status),
+        return apiFailure(parsed.path("msg").asText("the stream request failed with HTTP " + status),
                 status, code, requestId.isEmpty() ? headerRequestId : requestId, retryAfter,
                 failureReason(parsed.get("data")), null, null, false);
     }
@@ -2196,9 +2199,10 @@ public final class SparkRayClient {
                 if (retryable && attempt < maxRetries
                         && SparkRayApiException.RETRYABLE_HTTP_STATUS.contains(status)) {
                     lastFailure = unreadable;
-                    logRetry(method, path, "an unreadable body behind HTTP " + status, attempt);
-                    backOff(attempt, responseRetryAfter, deadline);
-                    continue;
+                    if (backOff(attempt, responseRetryAfter, deadline)) {
+                        logRetry(method, path, "an unreadable body behind HTTP " + status, attempt);
+                        continue;
+                    }
                 }
                 throw unreadable;
             }
@@ -2216,14 +2220,14 @@ public final class SparkRayClient {
                     // parser, in the envelope dialect (code, msg, data.reason, request_id).
                     int code = parsed.path("code").asInt(0);
                     String requestId = parsed.path("request_id").asText("");
-                    failure = new SparkRayApiException(parsed.path("msg").asText("the request failed with HTTP " + status),
-                            status, code, requestId.isEmpty() ? headerRequestId : requestId, retryAfterOf(response),
+                    failure = apiFailure(parsed.path("msg").asText("the request failed with HTTP " + status),
+                            status, code, requestId.isEmpty() ? headerRequestId : requestId, responseRetryAfter,
                             failureReason(parsed.get("data")), null, null, pricing);
                 } else {
                     String message = error.path("message").asText("");
-                    failure = new SparkRayApiException(
+                    failure = apiFailure(
                             message.isEmpty() ? "the request failed with HTTP " + status : message, status, 0,
-                            headerRequestId, retryAfterOf(response), null, textOrNull(error.get("type")),
+                            headerRequestId, responseRetryAfter, null, textOrNull(error.get("type")),
                             textOrNull(error.get("code")), pricing);
                 }
             } else {
@@ -2237,24 +2241,35 @@ public final class SparkRayClient {
                     return new ExchangeResult(data, response.headers());
                 }
                 String message = parsed.path("msg").asText("the request failed with HTTP " + status);
-                failure = new SparkRayApiException(message, status, code,
-                        requestId.isEmpty() ? headerRequestId : requestId, retryAfterOf(response),
+                failure = apiFailure(message, status, code,
+                        requestId.isEmpty() ? headerRequestId : requestId, responseRetryAfter,
                         failureReason(parsed.get("data")), null, null, pricing);
             }
             Duration retryAfter = failure.retryAfter().orElse(null);
-            if (retryable && attempt < maxRetries && failure.transientFailure()
-                    && !outlastsBudget(retryAfter, deadline)
-                    && (retryAfter == null || retryAfter.compareTo(MAX_RETRY_AFTER) <= 0)) {
+            if (retryable && attempt < maxRetries && failure.transientFailure()) {
                 lastFailure = failure;
-                logRetry(method, path, "HTTP " + status, attempt);
-                backOff(attempt, retryAfter, deadline);
-                continue;
+                if (backOff(attempt, retryAfter, deadline)) {
+                    logRetry(method, path, "HTTP " + status, attempt);
+                    continue;
+                }
             }
             throw failure;
         }
         throw lastFailure == null
                 ? new SparkRayTransportException("the request produced no response")
                 : lastFailure;
+    }
+
+    // A server can echo the Authorization header in any field included in describe().
+    private SparkRayApiException apiFailure(String message, int status, int code, String requestId,
+                                           Duration retryAfter, String reason, String type, String errorCode,
+                                           boolean pricing) {
+        return new SparkRayApiException(redact(message), status, code, redact(requestId), retryAfter,
+                redact(reason), redact(type), redact(errorCode), pricing);
+    }
+
+    private String redact(String text) {
+        return text == null ? null : text.replace(apiKey, "[redacted]");
     }
 
     private static String textOrNull(JsonNode node) {
@@ -2362,15 +2377,9 @@ public final class SparkRayClient {
         return reason != null && reason.isTextual() && !reason.asText().isEmpty() ? reason.asText() : null;
     }
 
-    // When the service asks for a wait longer than the whole remaining budget, waiting cannot lead
-    // to another attempt: backOff would sleep to the deadline and then throw this very failure.
-    // Throwing it now gives the same answer without the dead time. The asset library's daily limit
-    // is the clear case, with a Retry-After that runs until 00:00 UTC.
-    private boolean outlastsBudget(Duration retryAfter, Instant deadline) {
-        return retryAfter != null && retryAfter.compareTo(Duration.between(clock.instant(), deadline)) >= 0;
-    }
-
-    private void backOff(int attempt, Duration retryAfter, Instant deadline) {
+    // False means return the original refusal, including its Retry-After, instead of
+    // consuming the request budget. Apply the same policy to JSON and gateway errors.
+    private boolean backOff(int attempt, Duration retryAfter, Instant deadline) {
         long exponential = Math.min(retryBaseDelay.toMillis() << Math.min(attempt, 16), maxRetryDelay.toMillis());
         // The server's own delay wins with +0..25% positive jitter so synchronized clients do not
         // wake in lockstep.
@@ -2380,7 +2389,11 @@ public final class SparkRayClient {
                 : 0L;
         long delay = Math.max(Internal.jitter(exponential, random.getAsDouble()), retryAfterMillis);
         long remaining = Duration.between(clock.instant(), deadline).toMillis();
+        if (baseRetryAfterMillis > 0L && (delay >= remaining || delay > MAX_RETRY_AFTER.toMillis())) {
+            return false;
+        }
         sleeper.accept(Math.min(delay, Math.max(0L, remaining)));
+        return true;
     }
 
     private static boolean hasPendingAssets(TaskRecord task) {

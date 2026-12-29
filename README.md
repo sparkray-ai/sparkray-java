@@ -18,15 +18,7 @@ lifecycle plus uploads, the asset library, balance, usage and webhook verificati
 
 ## Install
 
-The package is not on Maven Central yet. Build it from source into your local Maven repository:
-
-```bash
-git clone https://github.com/sparkray-ai/sparkray-java.git
-cd sparkray-java
-mvn -B install
-```
-
-Then depend on it (Gradle: `mavenLocal()` and `implementation("ai.sparkray:sparkray-java:0.2.1")`):
+Add the Maven Central dependency to your `pom.xml`.
 
 ```xml
 <dependency>
@@ -36,8 +28,11 @@ Then depend on it (Gradle: `mavenLocal()` and `implementation("ai.sparkray:spark
 </dependency>
 ```
 
-After the first registry release the same coordinates will resolve from Maven Central without the
-clone.
+With Gradle, use `mavenCentral()` and add the following dependency.
+
+```kotlin
+implementation("ai.sparkray:sparkray-java:0.2.1")
+```
 
 ## Quickstart
 

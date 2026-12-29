@@ -1,6 +1,7 @@
 package ai.sparkray;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -246,6 +247,58 @@ class TextStreamTest {
             StreamedText answer = client.streamText(MODEL, INPUT, null);
             assertEquals("thinking", answer.text());
             assertEquals("sr_reason", answer.taskId());
+        }
+    }
+
+    @Test
+    void doneAtEofAfterEmptyEventsIsACompleteStream() throws Exception {
+        String body = ": heartbeat\r\ndata:   \r\n" + chunk("done") + "data: [DONE]";
+        try (StubServer server = answering(200, "text/event-stream", body)) {
+            assertEquals("done", server.client().streamText(MODEL, INPUT, null).text());
+            assertEquals(1, server.count("/jobs/stream"));
+        }
+    }
+
+    @Test
+    void nonObjectEventCannotSilentlyCompleteAPartialStream() throws Exception {
+        String body = chunk("partial") + "data: []\n\ndata: [DONE]\n\n";
+        try (StubServer server = answering(200, "text/event-stream", body)) {
+            SparkRayStreamException failure = assertThrows(SparkRayStreamException.class,
+                    () -> server.client().streamText(MODEL, INPUT, null));
+            assertEquals(SparkRayErrorKind.STREAM_ERROR, failure.kind());
+            assertEquals("partial", failure.partialText());
+            assertEquals(1, server.count("/jobs/stream"));
+        }
+    }
+
+    @Test
+    void inlineFailureRedactsEchoedAuthorizationAndKeepsPartialText() throws Exception {
+        String marker = "private-test-marker";
+        String body = chunk("start") + "data: {\"error\":\"denied Bearer " + marker + "\"}\n\n";
+        try (StubServer server = answering(200, "text/event-stream", body)) {
+            SparkRayClient client = server.clientBuilder().apiKey(marker).build();
+            SparkRayStreamException failure = assertThrows(SparkRayStreamException.class,
+                    () -> client.streamText(MODEL, INPUT, null));
+            assertTrue(failure.getMessage().contains("denied"));
+            assertFalse(failure.toString().contains(marker));
+            assertEquals("start", failure.partialText());
+            assertEquals("sr_stream", failure.taskId());
+            assertEquals(1, server.count("/jobs/stream"));
+        }
+    }
+
+    @Test
+    void streamRefusalDoesNotEchoAuthorizationOrGetRetried() throws Exception {
+        String marker = "private-test-marker";
+        String body = "{\"error\":{\"message\":\"denied " + marker + "\",\"code\":\"invalid_key\"}}";
+        try (StubServer server = answering(503, "application/json", body)) {
+            SparkRayClient client = server.clientBuilder().apiKey(marker).build();
+            SparkRayApiException failure = assertThrows(SparkRayApiException.class,
+                    () -> client.streamText(MODEL, INPUT, null));
+            assertEquals(503, failure.httpStatus());
+            assertEquals("req_stream", failure.requestId());
+            assertFalse(failure.describe().contains(marker));
+            assertEquals(1, server.count("/jobs/stream"));
         }
     }
 }

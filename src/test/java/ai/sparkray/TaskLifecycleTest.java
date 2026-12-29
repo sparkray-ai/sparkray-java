@@ -921,4 +921,82 @@ class TaskLifecycleTest {
             assertEquals(List.of(30_000L, 30_000L), sleeps);
         }
     }
+
+    @Test
+    void taskIdStaysInOnePathSegmentAfterBaseNormalization() throws Exception {
+        try (StubServer server = new StubServer().on("/v1/tasks/", (request, exchange) ->
+                StubServer.respond(exchange, 200, task("running", false, null)))) {
+            SparkRayClient client = server.clientBuilder().baseUrl(server.baseUrl() + "///").build();
+            client.getTask("a/b +%?#");
+            assertEquals("/v1/tasks/a%2Fb%20%2B%25%3F%23", server.first("/v1/tasks/").path());
+        }
+    }
+
+    @Test
+    void retryReusesKeyAndPreciseCostAcrossThrottleAndBadGateway() throws Exception {
+        AtomicInteger calls = new AtomicInteger();
+        List<Long> sleeps = new ArrayList<>();
+        try (StubServer server = new StubServer().on("/api/v1/jobs/retry", (request, exchange) -> {
+            switch (calls.incrementAndGet()) {
+                case 1 -> respond(exchange, 429, "{\"code\":429,\"msg\":\"later\"}", Map.of("Retry-After", "2"));
+                case 2 -> StubServer.respond(exchange, 502, "<html>bad gateway</html>");
+                default -> StubServer.respond(exchange, 200, StubServer.envelope(ACCEPTED));
+            }
+        })) {
+            SparkRayClient client = server.clientBuilder().randomSupplier(() -> 0.0d).sleeper(sleeps::add).build();
+            assertEquals("sr_1", client.retryTask("source", null, new BigDecimal("0.050000000")).taskId());
+            assertEquals(3, calls.get());
+            assertEquals(2, sleeps.size());
+            assertEquals(2000L, sleeps.get(0).longValue());
+            StubServer.Recorded first = server.first("/jobs/retry");
+            assertFalse(first.header("Idempotency-Key").isBlank());
+            assertEquals("0.050000000", MAPPER.readTree(first.body()).path("expectedCost").asText());
+            for (StubServer.Recorded attempt : server.recorded()) {
+                assertEquals(first.header("Idempotency-Key"), attempt.header("Idempotency-Key"));
+                assertEquals(first.body(), attempt.body());
+            }
+        }
+    }
+
+    @Test
+    void unreadableGatewayErrorRespectsRetryAfterAndRequestBudget() throws Exception {
+        for (String retryAfter : List.of("120", "15", "9")) {
+            List<Long> sleeps = new ArrayList<>();
+            try (StubServer server = new StubServer().on("/v1/tasks/", (request, exchange) ->
+                    respond(exchange, 503, "<html>busy</html>", Map.of("Retry-After", retryAfter)))) {
+                SparkRayClient client = server.clientBuilder()
+                        .requestTimeout(Duration.ofSeconds(10)).randomSupplier(() -> 1.0d).sleeper(sleeps::add).build();
+                SparkRayProtocolException failure = assertThrows(SparkRayProtocolException.class,
+                        () -> client.getTask("t"));
+                assertEquals(503, failure.httpStatus());
+                assertEquals(Duration.ofSeconds(Long.parseLong(retryAfter)), failure.retryAfter().orElseThrow());
+                assertTrue(sleeps.isEmpty());
+                assertEquals(1, server.recorded().size());
+            }
+        }
+    }
+
+    @Test
+    void diagnosticsRedactEchoedAuthorizationAcrossErrorDialects() throws Exception {
+        String marker = "private-test-marker";
+        try (StubServer server = new StubServer()
+                .on("/v1/tasks/", (request, exchange) ->
+                        respond(exchange, 401, unifiedError("auth", "invalid_key", "denied " + request.header("Authorization")),
+                                Map.of("X-SparkRay-Request-Id", "req-one")))
+                .on("/api/v1/jobs/retry", (request, exchange) -> StubServer.respond(exchange, 403,
+                        "{\"code\":403,\"msg\":\"denied " + marker + "\",\"request_id\":\"" + marker
+                                + "\",\"data\":{\"reason\":\"" + marker + "\"}}"))) {
+            SparkRayClient client = server.clientBuilder().apiKey(marker).build();
+            SparkRayApiException unified = assertThrows(SparkRayApiException.class, () -> client.getTask("t"));
+            SparkRayApiException job = assertThrows(SparkRayApiException.class, () -> client.retryTask("t", "once"));
+            assertEquals("req-one", unified.requestId());
+            assertEquals(403, job.httpStatus());
+            for (SparkRayApiException failure : List.of(unified, job)) {
+                assertTrue(failure.getMessage().contains("denied"));
+                assertFalse(failure.toString().contains(marker));
+                assertFalse(failure.describe().contains(marker));
+            }
+            assertEquals(2, server.recorded().size());
+        }
+    }
 }
