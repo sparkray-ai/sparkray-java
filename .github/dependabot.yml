@@ -8,3 +8,13 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    # Verify build and test tooling together. Runtime and release upgrades stay separate.
+    groups:
+      build-and-test:
+        patterns:
+          - "org.junit.jupiter:*"
+          - "org.apache.maven.plugins:maven-compiler-plugin"
+          - "org.apache.maven.plugins:maven-surefire-plugin"
+          - "org.apache.maven.plugins:maven-jar-plugin"
+          - "org.apache.maven.plugins:maven-source-plugin"
+          - "org.apache.maven.plugins:maven-javadoc-plugin"
