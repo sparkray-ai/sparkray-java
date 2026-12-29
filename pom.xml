@@ -198,7 +198,7 @@
               badly misleading: the log says the upload succeeded and then reports BUILD FAILURE,
               which reads as a failed release when the bundle is in fact sitting in the portal.
             -->
-            <version>0.11.0</version>
+            <version>0.12.0</version>
             <extensions>true</extensions>
             <configuration>
               <publishingServerId>central</publishingServerId>
