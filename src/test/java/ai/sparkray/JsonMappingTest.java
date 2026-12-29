@@ -22,6 +22,19 @@ class JsonMappingTest {
     private static final ObjectMapper MAPPER = SparkRayClient.newObjectMapper();
 
     @Test
+    @DisplayName("null properties and map entries stay off the wire while zero and false survive")
+    void nullInclusionPolicy() throws Exception {
+        Map<String, Object> input = new HashMap<>();
+        input.put("unused", null);
+        input.put("temperature", 0);
+        input.put("stream", false);
+        record Payload(String omitted, Map<String, Object> input) {}
+        String json = MAPPER.writeValueAsString(new Payload(null, input));
+        assertEquals(MAPPER.readTree("{\"input\":{\"temperature\":0,\"stream\":false}}"),
+                MAPPER.readTree(json));
+    }
+
+    @Test
     @DisplayName("a task state added after this release parses as UNKNOWN rather than failing")
     void unknownStateParses() throws Exception {
         TaskRecord record = MAPPER.readValue("""

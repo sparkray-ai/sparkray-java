@@ -14,7 +14,8 @@ before you spend.
 SparkRay bills in USD, pay as you go. Media generation is asynchronous: you quote a request (free),
 create a task (paid; the quoted amount is reserved), and wait for the result. This package covers that
 lifecycle plus uploads, the asset library, balance, usage and webhook verification. Requires
-**Java 17+**; the only runtime dependency is Jackson (`jackson-databind` 2.12 or newer).
+**Java 17+**. The only runtime dependency is Jackson 2.x. CI also verifies compatibility with
+`jackson-databind` 2.12 for applications that manage their own version.
 
 ## Install
 

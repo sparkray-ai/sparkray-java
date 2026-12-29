@@ -48,13 +48,10 @@
     <maven.compiler.release>17</maven.compiler.release>
 
     <!--
-      This declares the MINIMUM usable version, not a recommended one. Maven's nearest-wins
-      resolution lets the consumer's own Jackson take precedence, so this number only applies when
-      they have no Jackson at all. 2.12 is the release where record support landed; below it a
-      record is treated as an ordinary POJO with no usable constructor and deserialisation simply
-      fails. CI runs an extra pass against a recent version to confirm both ends of the range hold.
+      Use a current Jackson 2.x by default. A consumer's direct dependency can select
+      an older version, so CI also compiles and tests against the 2.12 record-support floor.
     -->
-    <jackson.version>2.12.0</jackson.version>
+    <jackson.version>2.23.1</jackson.version>
     <junit.version>5.11.4</junit.version>
   </properties>
 

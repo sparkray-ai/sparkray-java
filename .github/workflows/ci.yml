@@ -40,8 +40,6 @@ jobs:
       - name: Verify
         run: mvn -B verify
 
-      # The declared Jackson floor is 2.12, while day-to-day development runs something newer.
-      # Testing one end only means nobody learns when the other end breaks - and it breaks badly:
-      # on 2.11 a record has no usable constructor at all.
-      - name: Tests against a current Jackson
-        run: mvn -B test -Djackson.version=2.18.2
+      # Recompile from scratch so both the SDK and its tests use the documented minimum.
+      - name: Verify Jackson 2.12 compatibility
+        run: mvn -B clean test -Djackson.version=2.12.0
