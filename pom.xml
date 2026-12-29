@@ -54,7 +54,7 @@
       record is treated as an ordinary POJO with no usable constructor and deserialisation simply
       fails. CI runs an extra pass against a recent version to confirm both ends of the range hold.
     -->
-    <jackson.version>2.12.0</jackson.version>
+    <jackson.version>2.23.1</jackson.version>
     <junit.version>5.11.4</junit.version>
   </properties>
 
