@@ -38,6 +38,7 @@ public final class SparkRayWaitTimeoutException extends SparkRayException {
      *
      * @return the identifier of the task that is still running
      */
+    @Override
     public String taskId() {
         return taskId;
     }

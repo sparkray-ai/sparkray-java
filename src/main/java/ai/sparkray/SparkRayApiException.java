@@ -147,7 +147,7 @@ public final class SparkRayApiException extends SparkRayException {
 
     /**
      * The failure kind, folded from the envelope code, the unified {@code error.code}, the stable
-     * English message the service sends on task creation, and the HTTP status, in that order.
+     * English message where the code is not specific enough, and the HTTP status, in that order.
      *
      * @return the failure kind
      */
@@ -159,13 +159,24 @@ public final class SparkRayApiException extends SparkRayException {
             case 40202: return SparkRayErrorKind.SPEND_CAP_EXCEEDED;
             case 40301: return SparkRayErrorKind.MODEL_NOT_ALLOWED;
             case 40302: return SparkRayErrorKind.IP_NOT_ALLOWED;
+            case 40303: return SparkRayErrorKind.MODEL_UNAVAILABLE;
+            case 40310: return SparkRayErrorKind.EMAIL_NOT_VERIFIED;
             case 40901: return SparkRayErrorKind.PRICE_CHANGED;
             case 42901: return SparkRayErrorKind.CONCURRENCY_LIMIT;
             default: break;
         }
-        // POST /v1/tasks keeps the HTTP status but carries only the message; these stable English
-        // fragments refine it, each for its own status only.
-        String lowered = getMessage() == null ? "" : getMessage().toLowerCase(Locale.ROOT);
+        if (errorCode != null) {
+            switch (errorCode) {
+                case "insufficient_balance": return SparkRayErrorKind.INSUFFICIENT_BALANCE;
+                case "spend_cap_exceeded": return SparkRayErrorKind.SPEND_CAP_EXCEEDED;
+                case "model_not_allowed": return SparkRayErrorKind.MODEL_NOT_ALLOWED;
+                default: break;
+            }
+        }
+        // The /v1 code is often less specific than the cause ("forbidden", "invalid_request", or
+        // "task_creation_failed" from an older service); these stable English fragments refine it,
+        // each for its own status only.
+        String lowered = originalMessage() == null ? "" : originalMessage().toLowerCase(Locale.ROOT);
         if (httpStatus == 402 && lowered.contains("insufficient balance")) {
             return SparkRayErrorKind.INSUFFICIENT_BALANCE;
         }
@@ -177,6 +188,9 @@ public final class SparkRayApiException extends SparkRayException {
         }
         if (httpStatus == 403 && lowered.contains("ip not allowed")) {
             return SparkRayErrorKind.IP_NOT_ALLOWED;
+        }
+        if (httpStatus == 403 && lowered.contains("isn't available on this account")) {
+            return SparkRayErrorKind.MODEL_UNAVAILABLE;
         }
         if (httpStatus == 409 && lowered.contains("review the updated price")) {
             return SparkRayErrorKind.PRICE_CHANGED;
@@ -193,7 +207,6 @@ public final class SparkRayApiException extends SparkRayException {
         if (errorCode != null) {
             switch (errorCode) {
                 case "invalid_api_key": return SparkRayErrorKind.AUTHENTICATION;
-                case "spend_cap_exceeded": return SparkRayErrorKind.SPEND_CAP_EXCEEDED;
                 case "rate_limit_exceeded": return SparkRayErrorKind.RATE_LIMIT;
                 case "not_found":
                 case "model_not_found": return SparkRayErrorKind.NOT_FOUND;
@@ -337,6 +350,14 @@ public final class SparkRayApiException extends SparkRayException {
                 return "This model is not allowed for this API key. Use another key or change the key's model list.";
             case IP_NOT_ALLOWED:
                 return "This client IP is not allowed for this API key.";
+            case MODEL_UNAVAILABLE:
+                return "This model is not available on this account. Use another model; changing the key's "
+                        + "permissions does not help.";
+            case EMAIL_NOT_VERIFIED:
+                return "The account has not verified its email address, which blocks uploads, file imports and "
+                        + "creating API keys; running models is not affected. Open the verification link sent at "
+                        + "sign-up, or send a new one from the Console. The same key works once the address is "
+                        + "verified.";
             default:
                 break;
         }
@@ -348,9 +369,6 @@ public final class SparkRayApiException extends SparkRayException {
                     + "identically.";
             case 40201 -> "Insufficient balance. Add funds, then submit again.";
             case 40202 -> "A spend cap was reached. Raise the cap or wait for the next window.";
-            case 40310 -> "The account has not verified its email address, so it cannot run models yet. Open "
-                    + "the verification link sent at sign-up, or send a new one from the Console; the same "
-                    + "key starts working once the address is verified.";
             case 50301 -> "This model has no usable deployment or effective price at the moment. Back off and "
                     + "retry, or select another model.";
             case 50302 -> "A synchronous generation failed upstream and the charge was already refunded. Retry "

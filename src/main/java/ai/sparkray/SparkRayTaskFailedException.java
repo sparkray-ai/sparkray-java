@@ -46,6 +46,7 @@ public final class SparkRayTaskFailedException extends SparkRayException {
      *
      * @return the task identifier
      */
+    @Override
     public String taskId() {
         return taskId;
     }

@@ -68,5 +68,12 @@ public enum SparkRayErrorKind {
     /** The response was not the documented shape. */
     PROTOCOL,
     /** Writing the bytes to the presigned upload URL failed. */
-    UPLOAD
+    UPLOAD,
+    /** The model is not available on this account, whichever key is used (403). */
+    MODEL_UNAVAILABLE,
+    /**
+     * The account's email address is not verified (403). Blocks uploads, file imports and creating API
+     * keys; running models is not affected, and changing the key does not help.
+     */
+    EMAIL_NOT_VERIFIED
 }

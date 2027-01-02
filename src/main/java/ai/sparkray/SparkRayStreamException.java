@@ -64,6 +64,7 @@ public final class SparkRayStreamException extends SparkRayException {
      *
      * @return the task ID, or an empty string when the response carried none
      */
+    @Override
     public String taskId() {
         return taskId;
     }

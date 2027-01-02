@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `SparkRayException.taskId()`, `idempotencyKey()`, `outcomeUnknown()` and `expectedCost()`. Every failure
+  `run` raises after the task was accepted names the task, and every failure of `createTask`, `retryTask`
+  or `run` after the create was sent reports the key it used, generated or not. `outcomeUnknown()` says
+  the task may exist; resending the identical request under that key returns it instead of paying twice.
+- `SparkRayErrorKind.MODEL_UNAVAILABLE` (40303) and `EMAIL_NOT_VERIFIED` (40310). Both were reported as
+  `PERMISSION`. A `switch` expression over the enum without a `default` needs the two new cases.
+- `SparkRayClient.DEFAULT_CREATE_TIMEOUT`.
+
+### Changed
+- Creates get 40 seconds by default instead of 30, because the service can take almost 30 to accept a
+  task. A `requestTimeout` set on the builder still applies to every call, creates included.
+- `getMessage()` of these failures ends with how to recover when a task exists or may exist.
+- A create whose success response carries no task ID raises `SparkRayProtocolException` with the key;
+  the ID is read from `X-SparkRay-Task-Id` first.
+
+### Fixed
+- `run` no longer drops the ID of a paid task when a poll is refused, the record is unreadable or the
+  thread is interrupted.
+- A 402 with `error.code` `insufficient_balance` is `INSUFFICIENT_BALANCE` whatever its message says.
+- `remediation()` for an unverified email address no longer claims that models cannot be run; it blocks
+  uploads, file imports and creating API keys.
+
 ## 0.2.1 — 2026-12-26
 
 ### Fixed

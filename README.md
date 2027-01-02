@@ -141,10 +141,18 @@ try {
 } catch (SparkRayWaitTimeoutException late) {
     // Still running and billed: resume with client.waitForTerminal(late.taskId()).
 } catch (SparkRayException failure) {
+    if (!failure.taskId().isEmpty()) {
+        // The task exists and is billed: read it with client.waitForTerminal(failure.taskId()).
+    } else if (failure.outcomeUnknown()) {
+        // It may exist. Send the same request again with the same expectedCost and key:
+        // client.createTask(request.withExpectedCost(failure.expectedCost().get()), failure.idempotencyKey())
+        // returns the original task instead of a second one.
+    }
     switch (failure.kind()) {
         case PRICE_CHANGED -> System.out.println("price rose; quote again and review it");
         case INSUFFICIENT_BALANCE -> System.out.println("add funds");
         case PERMISSION -> System.out.println("this key lacks the permission for this call");
+        case EMAIL_NOT_VERIFIED -> System.out.println("verify the account's email address");
         default -> throw failure;
     }
 }
@@ -154,6 +162,7 @@ try {
 | --- | --- |
 | `AUTHENTICATION` | Missing, unknown, revoked or expired key (401) |
 | `PERMISSION`, `MODEL_NOT_ALLOWED`, `IP_NOT_ALLOWED` | The key may not do this (403); adding funds does not help |
+| `MODEL_UNAVAILABLE`, `EMAIL_NOT_VERIFIED` | The account may not do this (403); changing the key does not help |
 | `INSUFFICIENT_BALANCE`, `SPEND_CAP_EXCEEDED`, `BILLING` | 402 |
 | `PRICE_CHANGED` | The reservation would exceed `expectedCost` (409); nothing was created |
 | `IDEMPOTENCY_CONFLICT`, `CONFLICT` | Same key with a different request, or another 409 |
@@ -168,12 +177,17 @@ try {
 
 **Idempotency.** Every create and retry carries an `Idempotency-Key`. Pass `null` and a UUID is
 generated for that call and reused for each of its automatic retries, so a retry never creates a
-second task. Keep your own key when you might resend after an uncertain outcome (a timeout, a
-restart): the same key with the same request returns the original task; the same key with a changed
-request is refused with 409, and a changed request needs a new key.
+second task. When the call fails anyway, `failure.idempotencyKey()` hands that key back, and
+`failure.outcomeUnknown()` says whether the task may exist. Keep your own key when you might resend
+after a restart: the same key with the same request returns the original task; the same key with a
+changed request is refused with 409, and a changed request needs a new key.
+
+**Time budget.** One call gets 30 seconds, retries included, and a create gets 40
+(`DEFAULT_CREATE_TIMEOUT`); `requestTimeout(...)` on the builder replaces both. An attempt that uses the
+whole budget is not repeated: the call ends in a `TIMEOUT`, with `outcomeUnknown()` true for a create.
 
 **Automatic retries** (2 by default, exponential backoff with jitter from 0.5 s up to 8 s):
-reads, quotes, purges and keyed creates are retried on network errors, timeouts, 429 and
+reads, quotes, purges and keyed creates are retried within that budget on network errors, 429 and
 500 / 502 / 503 / 504. `Retry-After` is honoured when present; one longer than 60 s is returned to
 you as the error instead of slept through. 400, 401, 402, 403, 404 and 409 are never retried.
 Streams and file imports are never retried automatically.
@@ -266,7 +280,10 @@ stream that ends without `[DONE]`, is a `SparkRayStreamException` carrying `part
 - **403 with `PERMISSION`** — the key lacks the capability for that call (for example `run_models`,
   `read_tasks` or `purge_tasks`). Create a key with it; topping up does not help.
 - **`QUOTE_UNUSABLE`** — the quote carried no usable price, so nothing was spent. Retry the quote later.
-- **`WAIT_TIMEOUT`** — the task is still running; call `waitForTerminal(taskId)` again.
+- **403 with `EMAIL_NOT_VERIFIED`** — uploads, file imports and new keys need a verified email address.
+  Open the verification link; the same key then works. Running models is not affected.
+- **`WAIT_TIMEOUT`**, or any failure with a `taskId()` — the task is still running; call
+  `waitForTerminal(taskId)` again.
 - **Never ship the key** in a mobile app, desktop binary or browser code. Call from your server.
 
 ## Development
