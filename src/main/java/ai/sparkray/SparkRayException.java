@@ -79,7 +79,8 @@ public abstract sealed class SparkRayException extends RuntimeException
      *
      * <p>Set on failures of {@link SparkRayClient#createTask}, {@link SparkRayClient#retryTask} and
      * {@link SparkRayClient#run} from the moment the create is sent. Sending the identical request
-     * under this key again never creates a second task.
+     * under this key again never creates a second task. A failed
+     * {@link SparkRayClient#enhancePrompt(EnhancePromptRequest, String)} carries its key too.
      *
      * @return the key, or an empty string when the failure does not concern a create
      */
@@ -147,6 +148,18 @@ public abstract sealed class SparkRayException extends RuntimeException
                     + (expectedCost == null ? "" : " (expectedCost " + expectedCost.toPlainString() + ")")
                     + " again with idempotency key " + idempotencyKey
                     + " to get the original task back without paying twice";
+        }
+        return this;
+    }
+
+    /** Marks a failure of a prompt rewrite that was sent. */
+    final SparkRayException duringRewrite(String idempotencyKey, boolean outcomeUnknown) {
+        submissionKey = idempotencyKey;
+        unclearOutcome = outcomeUnknown;
+        if (outcomeUnknown) {
+            recovery = "the rewrite may have been charged: send the identical request again with idempotency key "
+                    + idempotencyKey + " to get its result without paying again; a 409 means it is still running or"
+                    + " failed without a charge, so if that lasts longer than a minute use a new key";
         }
         return this;
     }

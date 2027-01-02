@@ -8,7 +8,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.math.BigDecimal;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -433,6 +437,120 @@ class PaidCallRecoveryTest {
 
     private static SparkRayClient.Builder unconfigured(StubServer server, List<Long> slept) {
         return server.clientBuilder().randomSupplier(() -> 0.0d).sleeper(slept::add);
+    }
+
+    // ── prompt rewrites ─────────────────────────────────────────────────
+
+    private static final String REWRITES = "/api/v1/prompts/enhance";
+    private static final EnhancePromptRequest REWRITE = new EnhancePromptRequest("rain", null, null, null);
+
+    private static String envelopeError(int code, String reason) {
+        return "{\"code\":" + code + ",\"msg\":\"refused\""
+                + (reason == null ? "" : ",\"data\":{\"reason\":\"" + reason + "\"}") + "}";
+    }
+
+    @Test
+    @DisplayName("a rewrite whose answer was lost is fetched under the reported key, and charged once")
+    void lostRewriteIsFetchedUnderItsKey() throws Exception {
+        // As the service does it: a key with a finished rewrite returns that one, and only a finished
+        // rewrite is charged.
+        Map<String, Boolean> charged = new ConcurrentHashMap<>();
+        try (StubServer server = new StubServer().on(REWRITES, (sent, exchange) -> {
+            boolean replayed = charged.putIfAbsent(sent.header("Idempotency-Key"), true) != null;
+            if (!replayed) {
+                exchange.close();
+                return;
+            }
+            StubServer.respond(exchange, 200, StubServer.envelope("{\"prompt\":\"Autumn rain\",\"costUsd\":\"0.0001\","
+                    + "\"settled\":true,\"taskId\":\"sr_1\",\"replayed\":true}"));
+        })) {
+            SparkRayException failure = assertThrows(SparkRayTransportException.class,
+                    () -> server.client().enhancePrompt(REWRITE));
+            assertTrue(failure.outcomeUnknown());
+
+            EnhancedPrompt original = server.client().enhancePrompt(REWRITE, failure.idempotencyKey());
+            assertEquals("Autumn rain", original.prompt());
+            assertTrue(original.replayed());
+            assertEquals(1, charged.size());
+        }
+    }
+
+    @Test
+    @DisplayName("every failed rewrite reports its key, and whether it may have been charged")
+    void failedRewritesReportTheirKey() throws Exception {
+        // No task header belongs to a rewrite; one that turns up must not be taken for a task to read.
+        Map<String, String> stray = Map.of("X-SparkRay-Task-Id", "sr_x");
+        record Case(String name, Answer answer, SparkRayErrorKind kind, boolean unknown) { }
+        for (Case expected : List.of(
+                new Case("balance", new Answer(402, envelopeError(40201, null)), SparkRayErrorKind.INSUFFICIENT_BALANCE, false),
+                new Case("refused content", new Answer(400, envelopeError(400, "CONTENT_REJECTED")),
+                        SparkRayErrorKind.INVALID_REQUEST, false),
+                new Case("rate limit", new Answer(429, envelopeError(429, null)), SparkRayErrorKind.RATE_LIMIT, false),
+                new Case("failed and refunded", new Answer(503, envelopeError(50302, "ENHANCEMENT_FAILED")),
+                        SparkRayErrorKind.SERVER, false),
+                new Case("never started", new Answer(503, envelopeError(503, "ENHANCEMENT_UNAVAILABLE")),
+                        SparkRayErrorKind.SERVER, false),
+                new Case("not settled", new Answer(503, envelopeError(503, null)), SparkRayErrorKind.SERVER, true),
+                new Case("key in use", new Answer(409, envelopeError(409, "CONFLICT")), SparkRayErrorKind.CONFLICT, true),
+                new Case("408", new Answer(408, envelopeError(408, null)), SparkRayErrorKind.OTHER, true),
+                new Case("gateway page", new Answer(502, "<html>", stray), SparkRayErrorKind.PROTOCOL, true),
+                new Case("2xx page", new Answer(200, "<html>", stray), SparkRayErrorKind.PROTOCOL, true),
+                new Case("2xx without data", new Answer(200, "{\"code\":200}", stray), SparkRayErrorKind.PROTOCOL, true),
+                new Case("2xx that does not map", new Answer(200, StubServer.envelope("{\"costUsd\":\"x\"}"), stray),
+                        SparkRayErrorKind.PROTOCOL, true))) {
+            try (StubServer server = creating(REWRITES, List.of(expected.answer()))) {
+                SparkRayException failure = assertThrows(SparkRayException.class,
+                        () -> server.client().enhancePrompt(REWRITE), expected.name());
+
+                assertEquals(expected.kind(), failure.kind(), expected.name());
+                assertEquals(expected.unknown(), failure.outcomeUnknown(), expected.name());
+                assertEquals("", failure.taskId(), expected.name());
+                assertEquals(1, server.recorded().size(), expected.name());
+                assertEquals(server.first(REWRITES).header("Idempotency-Key"), failure.idempotencyKey(), expected.name());
+                String message = failure.getMessage();
+                assertFalse(message.contains("the task"), message);
+                assertEquals(expected.unknown(), message.contains("the rewrite may have been charged")
+                        && message.contains("idempotency key " + failure.idempotencyKey()), message);
+                if (failure instanceof SparkRayApiException refusal) {
+                    assertEquals(expected.unknown(), refusal.remediation().startsWith("The rewrite may have been charged"),
+                            refusal.remediation());
+                }
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("a rewrite gets 50 seconds by default, and a configured requestTimeout wins")
+    void rewriteBudget() throws Exception {
+        // The clock moves 45 seconds between setting the budget and sending, which only 50 survives.
+        try (StubServer server = new StubServer().onData(REWRITES, "{\"prompt\":\"Autumn rain\"}")) {
+            assertEquals("Autumn rain", server.clientBuilder().clock(new SteppingClock()).build()
+                    .enhancePrompt(REWRITE).prompt());
+            assertThrows(SparkRayTimeoutException.class, () -> server.clientBuilder().clock(new SteppingClock())
+                    .requestTimeout(SparkRayClient.DEFAULT_REQUEST_TIMEOUT).build().enhancePrompt(REWRITE));
+            assertEquals(1, server.recorded().size());
+        }
+    }
+
+    private static final class SteppingClock extends Clock {
+        private Instant now = Instant.parse("2027-01-02T00:00:00Z");
+
+        @Override
+        public Instant instant() {
+            Instant current = now;
+            now = now.plusSeconds(45);
+            return current;
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
     }
 
     // ── 402 and 403 ─────────────────────────────────────────────────────

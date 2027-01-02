@@ -183,7 +183,7 @@ after a restart: the same key with the same request returns the original task; t
 changed request is refused with 409, and a changed request needs a new key.
 
 **Time budget.** One call gets 30 seconds, retries included, and a create gets 40
-(`DEFAULT_CREATE_TIMEOUT`); `requestTimeout(...)` on the builder replaces both. An attempt that uses the
+(`DEFAULT_CREATE_TIMEOUT`), a prompt rewrite 50; `requestTimeout(...)` on the builder replaces them all. An attempt that uses the
 whole budget is not repeated: the call ends in a `TIMEOUT`, with `outcomeUnknown()` true for a create.
 
 **Automatic retries** (2 by default, exponential backoff with jitter from 0.5 s up to 8 s):
@@ -230,7 +230,10 @@ Browse Cast with `listAssetEntities("character", cursor, 50)`, starting with a n
 Use `getAssetEntity(id).assets()` for ordered references. For a paid rewrite use
 `enhancePrompt(new EnhancePromptRequest(prompt, "text-to-image", "expand", "anime"), key)`.
 Before rewriting, check `GET /console/v1/catalog/prompt-enhance` and approve the current
-`maxCostUsd` reservation. Generation is a separate paid request.
+`maxCostUsd` reservation. Generation is a separate paid request. When a rewrite fails with
+`outcomeUnknown()`, it may have been charged: send the identical request with `failure.idempotencyKey()`,
+and a finished rewrite comes back at no extra cost. A 409 means it is still running or failed; a failed
+rewrite is not charged, and needs a new key.
 
 ```java
 UploadedFile file = client.uploadFile(Path.of("reference.png"));   // upload ticket, PUT, commit

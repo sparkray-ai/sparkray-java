@@ -122,6 +122,14 @@ public final class SparkRayClient {
     public static final Duration DEFAULT_CREATE_TIMEOUT = Duration.ofSeconds(40);
 
     /**
+     * Default budget for {@link #enhancePrompt(EnhancePromptRequest, String)}: 50 seconds. The service
+     * rewrites while the call waits and can try for 40 seconds before it gives up; hanging up early
+     * loses a result it may charge. A {@link Builder#requestTimeout(Duration)} set on the builder
+     * replaces this as well.
+     */
+    public static final Duration DEFAULT_ENHANCE_TIMEOUT = Duration.ofSeconds(50);
+
+    /**
      * Default idle budget for {@link #streamText(String, Map, Consumer)}, covering both the wait
      * for response headers and the gap between consecutive SSE events: 5 minutes, so reasoning
      * models that pause longer than {@link #DEFAULT_REQUEST_TIMEOUT} before emitting tokens are not
@@ -312,6 +320,7 @@ public final class SparkRayClient {
     private final String rootUrl;
     private final Duration requestTimeout;
     private final Duration createTimeout;
+    private final Duration enhanceTimeout;
     private final Duration uploadTimeout;
     private final Duration waitTimeout;
     private final boolean waitTimeoutConfigured;
@@ -338,6 +347,7 @@ public final class SparkRayClient {
                 : baseUrl;
         this.requestTimeout = builder.requestTimeout;
         this.createTimeout = builder.requestTimeoutConfigured ? builder.requestTimeout : DEFAULT_CREATE_TIMEOUT;
+        this.enhanceTimeout = builder.requestTimeoutConfigured ? builder.requestTimeout : DEFAULT_ENHANCE_TIMEOUT;
         this.uploadTimeout = builder.uploadTimeout;
         this.waitTimeout = builder.waitTimeout;
         this.waitTimeoutConfigured = builder.waitTimeoutConfigured;
@@ -500,7 +510,8 @@ public final class SparkRayClient {
 
         /**
          * Sets the budget for one API call, retries included. Without it, creates get
-         * {@link SparkRayClient#DEFAULT_CREATE_TIMEOUT} and every other call
+         * {@link SparkRayClient#DEFAULT_CREATE_TIMEOUT}, prompt rewrites
+         * {@link SparkRayClient#DEFAULT_ENHANCE_TIMEOUT} and every other call
          * {@link SparkRayClient#DEFAULT_REQUEST_TIMEOUT}.
          *
          * @param requestTimeout a positive duration
@@ -723,7 +734,8 @@ public final class SparkRayClient {
     }
 
     /**
-     * The budget for one API call other than a create; see {@link #DEFAULT_CREATE_TIMEOUT}.
+     * The budget for one API call other than a create or a prompt rewrite; see
+     * {@link #DEFAULT_CREATE_TIMEOUT} and {@link #DEFAULT_ENHANCE_TIMEOUT}.
      *
      * @return the configured per-call budget
      */
@@ -831,11 +843,37 @@ public final class SparkRayClient {
         return enhancePrompt(request, null);
     }
 
-    /** Paid rewrite. Reuse a key only for an unchanged request. */
+    /**
+     * Rewrites a prompt and waits for the result. <b>This is a paid call</b>, sent once.
+     *
+     * <p>A key that already produced a rewrite returns that one, {@link EnhancedPrompt#replayed()} and
+     * at no extra cost, whatever the new prompt says: use a key for one request only. A rewrite that
+     * fails is not charged, and its key stays used (409), so try again with a new one.
+     *
+     * <p>Every failure after the request was sent carries {@link SparkRayException#idempotencyKey()},
+     * generated or not. When {@link SparkRayException#outcomeUnknown()} is true the rewrite may have
+     * been charged; the identical request under that key then returns it. A 409 means it is still
+     * running or failed without a charge.
+     *
+     * @param request        the prompt and its options
+     * @param idempotencyKey at most 255 characters; {@code null} generates one
+     * @return the rewritten prompt and what it cost
+     * @throws NullPointerException     when {@code request} is null
+     * @throws IllegalArgumentException when the key is malformed
+     * @throws SparkRayException        when the service refuses or gives no usable answer
+     */
     public EnhancedPrompt enhancePrompt(EnhancePromptRequest request, String idempotencyKey) {
         Objects.requireNonNull(request, "request");
-        return call("POST", "/prompts/enhance", request, idempotencyHeaders(idempotencyKey),
-                false, requestTimeout, EnhancedPrompt.class);
+        Map<String, String> idempotency = idempotencyHeaders(idempotencyKey);
+        CreateOutcome outcome = new CreateOutcome(true);
+        try {
+            ExchangeResult result = exchangeWithHeaders("POST", "/prompts/enhance", request, idempotency, false,
+                    enhanceTimeout, false, false, outcome);
+            outcome.answered(200, null, result.headers());
+            return toType(result.body(), EnhancedPrompt.class);
+        } catch (SparkRayException failure) {
+            throw failure.duringRewrite(idempotency.get("Idempotency-Key"), outcome.unknown);
+        }
     }
 
     // ── Catalogue ───────────────────────────────────────────────────────
@@ -1133,11 +1171,11 @@ public final class SparkRayClient {
     // charge.
     private AcceptedTask submit(String path, Object body, Map<String, String> idempotency, BigDecimal expectedCost,
                                 boolean unified) {
-        CreateOutcome outcome = new CreateOutcome();
+        CreateOutcome outcome = new CreateOutcome(false);
         try {
             ExchangeResult result = exchangeWithHeaders("POST", path, body, idempotency, true, createTimeout, unified,
                     false, outcome);
-            outcome.answered(200, 0, result.headers());
+            outcome.answered(200, null, result.headers());
             AcceptedTask accepted = toType(result.body(), AcceptedTask.class);
             if (accepted.taskId() != null && !accepted.taskId().isBlank()) {
                 return accepted;
@@ -1153,20 +1191,33 @@ public final class SparkRayClient {
         }
     }
 
-    // What the attempts of one create leave behind.
+    // What the attempts of one paid call leave behind.
     private static final class CreateOutcome {
 
+        // Reasons of a 503 from a prompt rewrite that settle the matter: it failed and was not
+        // charged, or was never started.
+        private static final Set<String> REWRITE_NOT_CHARGED =
+                Set.of("ENHANCEMENT_FAILED", "ENHANCEMENT_UNAVAILABLE");
+
+        // The call is a prompt rewrite, which has no task header and its own rules.
+        private final boolean rewrite;
         // Some attempt may have created the task without telling us.
         private boolean unknown;
         // Read from a success whose body could not be used.
         private String taskId = "";
 
+        CreateOutcome(boolean rewrite) {
+            this.rewrite = rewrite;
+        }
+
         void unanswered() {
             unknown = true;
         }
 
-        // An answer that did not yield an accepted task.
-        void answered(int status, int code, HttpHeaders headers) {
+        // An answer that did not yield a usable result; refusal is null for a success that could not
+        // be read.
+        void answered(int status, SparkRayApiException refusal, HttpHeaders headers) {
+            int code = refusal == null ? 0 : refusal.businessCode();
             int verdict = status;
             if (status / 100 == 2 && code != 0) {
                 // An envelope may report a refusal under HTTP 2xx; its code carries the class
@@ -1176,7 +1227,14 @@ public final class SparkRayClient {
                     verdict /= 10;
                 }
             }
-            if (verdict / 100 == 2) {
+            if (rewrite) {
+                if (refusal != null && refusal.reason().filter(REWRITE_NOT_CHARGED::contains).isPresent()) {
+                    return;
+                }
+                // 409: an earlier request under this key has no result yet. It may still get one, and
+                // be charged.
+                unknown |= verdict / 100 == 2 || verdict == 408 || verdict == 409 || verdict >= 500;
+            } else if (verdict / 100 == 2) {
                 unknown = true;
                 // Only on a success: the service names the task before it knows whether it will be
                 // accepted, so a refusal can carry the ID of a task that was never charged.
@@ -2161,7 +2219,7 @@ public final class SparkRayClient {
     // Single-attempt read inside waitForTerminal (no inner retry amplification) with poll-hint parsing.
     private PollResponse pollTask(String taskId, Duration timeout) {
         ExchangeResult result = exchangeWithHeaders("GET", taskPath(taskId), null, Map.of(), false, timeout, true, false,
-                new CreateOutcome());
+                new CreateOutcome(false));
         TaskRecord task = toType(result.body(), TaskRecord.class);
         Long pollAfterMillis = parsePollAfterMillis(result.headers());
         return new PollResponse(task, pollAfterMillis);
@@ -2221,15 +2279,15 @@ public final class SparkRayClient {
     private JsonNode exchange(String method, String path, Object body, Map<String, String> extraHeaders,
                               boolean retryable, Duration timeout, boolean unified, boolean pricing) {
         return exchangeWithHeaders(method, path, body, extraHeaders, retryable, timeout, unified, pricing,
-                new CreateOutcome()).body();
+                new CreateOutcome(false)).body();
     }
 
     // One request with bounded retries. unified: the path is under the root (/v1/...), success is a
     // bare JSON object and a failure is {"error":{message,type,code}}; otherwise the path is under
     // the base URL (/api/v1/...) and both success and failure are the {code,msg,data,request_id}
     // envelope, whose data is returned. pricing: the request is a quote, where a 503 means pricing
-    // is unavailable. outcome: told about every attempt that was not a usable success; only a create
-    // reads it.
+    // is unavailable. outcome: told about every attempt that was not a usable success; only a paid
+    // call reads it.
     private ExchangeResult exchangeWithHeaders(String method, String path, Object body, Map<String, String> extraHeaders,
                                                boolean retryable, Duration timeout, boolean unified, boolean pricing,
                                                CreateOutcome outcome) {
@@ -2296,7 +2354,7 @@ public final class SparkRayClient {
                         responseRetryAfter);
             }
             if (unreadable != null) {
-                outcome.answered(status, 0, response.headers());
+                outcome.answered(status, null, response.headers());
                 // An empty or unreadable body behind a 429 / 5xx is an ambiguous outcome: retry it
                 // like the status alone (a create carries its key, so a retry cannot duplicate it).
                 if (retryable && attempt < maxRetries
@@ -2339,7 +2397,7 @@ public final class SparkRayClient {
                 if (status / 100 == 2 && code == 200) {
                     JsonNode data = parsed.get("data");
                     if (data == null || data.isNull()) {
-                        outcome.answered(status, 0, response.headers());
+                        outcome.answered(status, null, response.headers());
                         throw new SparkRayProtocolException("a successful envelope carried no data", status, null);
                     }
                     return new ExchangeResult(data, response.headers());
@@ -2349,7 +2407,7 @@ public final class SparkRayClient {
                         requestId.isEmpty() ? headerRequestId : requestId, responseRetryAfter,
                         failureReason(parsed.get("data")), null, null, pricing);
             }
-            outcome.answered(status, failure.businessCode(), response.headers());
+            outcome.answered(status, failure, response.headers());
             Duration retryAfter = failure.retryAfter().orElse(null);
             if (retryable && attempt < maxRetries && failure.transientFailure()) {
                 lastFailure = failure;
