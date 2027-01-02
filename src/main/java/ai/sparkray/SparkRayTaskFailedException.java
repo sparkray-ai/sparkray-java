@@ -44,11 +44,11 @@ public final class SparkRayTaskFailedException extends SparkRayException {
     /**
      * The task that failed.
      *
-     * @return the task identifier
+     * @return the task identifier; the one the task was accepted under when its record carried none
      */
     @Override
     public String taskId() {
-        return taskId;
+        return taskId == null || taskId.isBlank() ? super.taskId() : taskId;
     }
 
     /**

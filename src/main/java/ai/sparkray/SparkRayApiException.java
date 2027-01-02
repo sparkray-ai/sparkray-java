@@ -303,14 +303,27 @@ public final class SparkRayApiException extends SparkRayException {
     }
 
     /**
-     * What to do about this specific code, in one sentence.
+     * What to do about this failure.
+     *
+     * <p>Usually one sentence about its code. When the task exists, how to read it comes first. When
+     * it only may exist ({@link #outcomeUnknown()}), how to get it back is the whole answer: advice
+     * for the code, such as "nothing was created" or "submit again", does not hold then.
      *
      * <p>Intended for logs and operator-facing messages. Programs should branch on
      * {@link #businessCode()}.
      *
-     * @return one sentence describing the fix
+     * @return the fix, in prose
      */
     public String remediation() {
+        String recovery = recovery();
+        if (recovery == null) {
+            return remediationByCause();
+        }
+        String first = Character.toUpperCase(recovery.charAt(0)) + recovery.substring(1) + ".";
+        return taskId().isEmpty() ? first : first + " " + remediationByCause();
+    }
+
+    private String remediationByCause() {
         // A reason is more specific than the code it rides on, and the generic advice for its HTTP
         // status would point at the wrong fix.
         if (reason != null) {
@@ -409,6 +422,7 @@ public final class SparkRayApiException extends SparkRayException {
         if (errorCode != null) {
             out.append(" error.code=").append(errorCode);
         }
-        return out.append(": ").append(getMessage()).append(" -> ").append(remediation()).toString();
+        // The message without its recovery advice: remediation() opens with it.
+        return out.append(": ").append(originalMessage()).append(" -> ").append(remediation()).toString();
     }
 }

@@ -128,6 +128,11 @@ public abstract sealed class SparkRayException extends RuntimeException
         return super.getMessage();
     }
 
+    /** What to do next when a task exists or may exist, or null when neither is the case. */
+    final String recovery() {
+        return recovery;
+    }
+
     /** Marks a failure of a create that was sent; {@code taskId} may be empty. */
     final SparkRayException duringCreate(String idempotencyKey, BigDecimal expectedCost, String taskId,
                                          boolean outcomeUnknown) {

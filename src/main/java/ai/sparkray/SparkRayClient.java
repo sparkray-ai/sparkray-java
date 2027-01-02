@@ -2210,7 +2210,9 @@ public final class SparkRayClient {
     private <T> T toType(JsonNode data, Class<T> type) {
         try {
             return mapper.treeToValue(data, type);
-        } catch (JsonProcessingException failure) {
+        } catch (JsonProcessingException | IllegalArgumentException failure) {
+            // Jackson reports an IOException from a deserializer, here an unreadable timestamp, as an
+            // IllegalArgumentException.
             throw new SparkRayProtocolException(
                     "the response payload did not match " + type.getSimpleName(), 200, failure);
         }

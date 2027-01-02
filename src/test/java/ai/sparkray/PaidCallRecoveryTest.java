@@ -14,6 +14,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.DisplayName;
@@ -48,6 +50,9 @@ class PaidCallRecoveryTest {
         }
     }
 
+    /** The connection closes without an answer. */
+    private static final Answer DROPPED = new Answer(0, "");
+
     /** Quotes, accepts one task and answers every poll with {@code poll}. */
     private static StubServer accepting(Answer poll) throws IOException {
         return new StubServer().onData("/api/v1/jobs/quote", QUOTE)
@@ -65,6 +70,10 @@ class PaidCallRecoveryTest {
         AtomicInteger next = new AtomicInteger();
         return new StubServer().on(path, (sent, exchange) -> {
             Answer answer = answers.get(next.getAndIncrement());
+            if (answer == DROPPED) {
+                exchange.close();
+                return;
+            }
             answer.headers().forEach((name, value) -> exchange.getResponseHeaders().add(name, value));
             StubServer.respond(exchange, answer.status(), answer.body());
         });
@@ -90,6 +99,8 @@ class PaidCallRecoveryTest {
                 new Case(new Answer(401, error("invalid_api_key", "invalid API key")),
                         SparkRayApiException.class, SparkRayErrorKind.AUTHENTICATION),
                 new Case(new Answer(200, "[]"), SparkRayProtocolException.class, SparkRayErrorKind.PROTOCOL),
+                new Case(new Answer(200, "{\"taskId\":\"sr_1\",\"state\":\"running\",\"createdAt\":\"yesterday\"}"),
+                        SparkRayProtocolException.class, SparkRayErrorKind.PROTOCOL),
                 new Case(new Answer(200, task("paused")), SparkRayApiException.class, SparkRayErrorKind.OTHER))) {
             try (StubServer server = accepting(expected.poll())) {
                 SparkRayException failure = assertThrows(SparkRayException.class,
@@ -147,6 +158,11 @@ class PaidCallRecoveryTest {
             assertEquals("order-7", failed.idempotencyKey());
             assertEquals("task sr_1 ended failed", failed.getMessage());
         }
+        try (StubServer server = accepting(new Answer(200, "{\"state\":\"failed\"}"))) {
+            SparkRayTaskFailedException failed = assertThrows(SparkRayTaskFailedException.class,
+                    () -> server.client().run(request(), CEILING));
+            assertNamesTheTask(server, failed);
+        }
     }
 
     // ── the create itself ───────────────────────────────────────────────
@@ -171,12 +187,21 @@ class PaidCallRecoveryTest {
                 new Case("503 then 402", List.of(down, poor), SparkRayErrorKind.INSUFFICIENT_BALANCE, true, ""),
                 new Case("502 page then 402", List.of(new Answer(502, "<html>"), poor),
                         SparkRayErrorKind.INSUFFICIENT_BALANCE, true, ""),
+                new Case("a drop then 402", List.of(DROPPED, poor), SparkRayErrorKind.INSUFFICIENT_BALANCE, true, ""),
+                new Case("a drop then 429", List.of(DROPPED, slowDown), SparkRayErrorKind.RATE_LIMIT, true, ""),
                 new Case("2xx page", List.of(new Answer(200, "<html>")), SparkRayErrorKind.PROTOCOL, true, ""),
                 new Case("2xx without an ID", List.of(new Answer(202, "{}")), SparkRayErrorKind.PROTOCOL, true, ""),
                 new Case("2xx page naming the task", List.of(new Answer(202, "<html>", Map.of("X-SparkRay-Task-Id", "sr_9"))),
                         SparkRayErrorKind.PROTOCOL, true, "sr_9"),
                 new Case("2xx record that does not map, naming the task",
                         List.of(new Answer(202, "{\"taskId\":{}}", Map.of("X-SparkRay-Task-Id", "sr_9"))),
+                        SparkRayErrorKind.PROTOCOL, true, "sr_9"),
+                new Case("2xx record with an unreadable timestamp",
+                        List.of(new Answer(202, "{\"taskId\":\"sr_1\",\"createdAt\":\"yesterday\"}")),
+                        SparkRayErrorKind.PROTOCOL, true, ""),
+                new Case("2xx record with an unreadable timestamp, naming the task",
+                        List.of(new Answer(202, "{\"taskId\":\"sr_9\",\"createdAt\":\"yesterday\"}",
+                                Map.of("X-SparkRay-Task-Id", "sr_9"))),
                         SparkRayErrorKind.PROTOCOL, true, "sr_9"))) {
             try (StubServer server = creating("/v1/tasks", expected.answers())) {
                 SparkRayException failure = assertThrows(SparkRayException.class, () -> server.client()
@@ -230,6 +255,100 @@ class PaidCallRecoveryTest {
         }
     }
 
+    @Test
+    @DisplayName("a create interrupted while it waits for the answer may have gone through")
+    void interruptedCreateIsUnknown() throws Exception {
+        CountDownLatch arrived = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        try (StubServer server = new StubServer().on("/v1/tasks", (sent, exchange) -> {
+            arrived.countDown();
+            try {
+                release.await(10, TimeUnit.SECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            exchange.close();
+        })) {
+            AtomicReference<SparkRayException> failure = new AtomicReference<>();
+            AtomicReference<Boolean> flag = new AtomicReference<>();
+            Thread worker = new Thread(() -> {
+                failure.set(assertThrows(SparkRayException.class, () -> server.client().createTask(request(), null)));
+                flag.set(Thread.currentThread().isInterrupted());
+            });
+            worker.start();
+            assertTrue(arrived.await(10, TimeUnit.SECONDS));
+            worker.interrupt();
+            worker.join(10_000);
+            release.countDown();
+
+            assertInstanceOf(SparkRayTransportException.class, failure.get());
+            assertTrue(flag.get(), "the interrupt must stay visible to the caller");
+            assertTrue(failure.get().outcomeUnknown());
+            assertEquals(server.first("/v1/tasks").header("Idempotency-Key"), failure.get().idempotencyKey());
+            assertEquals(1, server.recorded().size());
+        }
+    }
+
+    @Test
+    @DisplayName("advice never says to submit again, or that nothing was created, while the task may exist")
+    void adviceFitsAnUnknownOutcome() throws Exception {
+        Answer down = new Answer(503, error("task_creation_failed", "pricing is temporarily unavailable"));
+        Answer poor = new Answer(402, error("insufficient_balance", "Your balance is too low for this request."));
+        Answer dearer = new Answer(409, error("invalid_request", "review the updated price"));
+        record Case(SparkRayErrorKind kind, List<Answer> unclear, List<Answer> clear) { }
+        for (Case expected : List.of(
+                new Case(SparkRayErrorKind.PRICING_UNAVAILABLE, List.of(down, down, down), null),
+                new Case(SparkRayErrorKind.INSUFFICIENT_BALANCE, List.of(DROPPED, poor), List.of(poor)),
+                new Case(SparkRayErrorKind.PRICE_CHANGED, List.of(DROPPED, dearer), List.of(dearer)))) {
+            SparkRayApiException failure = refused(expected.unclear(), "k-1");
+            assertEquals(expected.kind(), failure.kind());
+            assertEquals("The task may have been created: send the identical request again with idempotency key k-1"
+                    + " to get the original task back without paying twice.", failure.remediation());
+            for (String text : List.of(failure.remediation(), failure.describe())) {
+                for (String wrong : List.of("othing was created", "submit", "Retry later", "Add funds")) {
+                    assertFalse(text.contains(wrong), text);
+                }
+            }
+            assertTrue(failure.describe().endsWith(" -> " + failure.remediation()), failure.describe());
+            assertEquals(failure.describe().indexOf("k-1"), failure.describe().lastIndexOf("k-1"),
+                    failure.describe());
+
+            if (expected.clear() != null) {
+                String advice = refused(expected.clear(), "k-1").remediation();
+                assertFalse(advice.contains("may have been created"), advice);
+                assertTrue(advice.contains("submit"), advice);
+            }
+        }
+        // With a task to read, that comes first and the cause still gets its advice.
+        try (StubServer server = accepting(new Answer(403,
+                error("forbidden", "operation not available to this API key")))) {
+            SparkRayApiException failure = assertThrows(SparkRayApiException.class,
+                    () -> server.client().run(request(), CEILING));
+            assertTrue(failure.remediation().startsWith("Task sr_1 was created and is billed normally"),
+                    failure.remediation());
+            assertTrue(failure.remediation().contains("This key lacks the permission"), failure.remediation());
+        }
+    }
+
+    @Test
+    @DisplayName("kind() reads the service's message, not the recovery advice added to it")
+    void kindIgnoresTheAdvice() throws Exception {
+        // The advice quotes the caller's key, so a key can contain any of the phrases kind() looks for.
+        Answer slowDown = new Answer(429, error("rate_limit_exceeded", "slow down"), Map.of("Retry-After", "120"));
+        SparkRayApiException failure = refused(List.of(DROPPED, slowDown), "too many active tasks");
+        assertTrue(failure.getMessage().contains("too many active tasks"), failure.getMessage());
+        assertEquals(SparkRayErrorKind.RATE_LIMIT, failure.kind());
+    }
+
+    private static SparkRayApiException refused(List<Answer> answers, String key) throws IOException {
+        try (StubServer server = creating("/v1/tasks", answers)) {
+            SparkRayApiException failure = assertThrows(SparkRayApiException.class,
+                    () -> server.client().createTask(request(), key));
+            assertEquals(answers.size(), server.recorded().size());
+            return failure;
+        }
+    }
+
     private static void pause(long millis) {
         try {
             Thread.sleep(millis);
@@ -266,6 +385,13 @@ class PaidCallRecoveryTest {
                     () -> server.client().retryTask("sr_0", "k"));
             assertEquals(SparkRayErrorKind.INSUFFICIENT_BALANCE, failure.kind());
             assertFalse(failure.outcomeUnknown(), "the envelope's code says nothing was created");
+        }
+        try (StubServer server = creating("/api/v1/jobs/retry",
+                List.of(new Answer(200, "{\"code\":200,\"msg\":\"success\"}", Map.of("X-SparkRay-Task-Id", "sr_9"))))) {
+            SparkRayException failure = assertThrows(SparkRayProtocolException.class,
+                    () -> server.client().retryTask("sr_0", "k"));
+            assertTrue(failure.outcomeUnknown(), "a success without data still is a success");
+            assertEquals("sr_9", failure.taskId());
         }
     }
 
